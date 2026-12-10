@@ -1,0 +1,212 @@
+;; =============================================================================
+;; carp-blas-physics / blas_fracture.carp
+;; Re-Entrant 64-Bit `SWAR` `dilate64` + 6-Face Bitmask Union-Find Island
+;; Fracture Detection & Lossless `FOLD_BIT`-Preserving `PyramidBlas64` Splitting
+;; =============================================================================
+
+(deftemplate cbphys-islands-c (Fn [(Ptr Uint32) (Ptr Uint32) Int Int Int (Ptr Uint32) (Ptr Int)] Int)
+  "int $NAME(uint32_t* dir, uint32_t* hdr, int bdim, int solid_only, int max_isl, uint32_t* out_masks, int* out_vox)"
+  "$DECL { return cbphys_analyze_pyramid_islands(dir, hdr, bdim, solid_only, max_isl, out_masks, out_vox); }")
+
+(deftemplate cbphys-axis-proj-c (Fn [(Ptr Uint32) (Ptr Uint32) Int Int (Ptr Int)] ())
+  "void $NAME(uint32_t* dir, uint32_t* hdr, int bdim, int solid_only, int* out_info)"
+  "$DECL { cbphys_axis_project_pyramid(dir, hdr, bdim, solid_only, out_info); }")
+
+(deftype BlasSlabBounds [
+  empty       Bool
+  min-x       Int
+  max-x       Int
+  min-y       Int
+  max-y       Int
+  min-z       Int
+  max-z       Int
+  split-axis  Int ;; -1 if contiguous on all 3 axes; 0 (X), 1 (Y), or 2 (Z) if a void slab bisects!
+  split-coord Int ;; Voxel plane coordinate of the interior 0-slab when `split-axis >= 0`
+])
+
+(defmodule BlasFracture
+  (defn- u32-z [] (Uint32.from-long 0l))
+  (defn- u32-f [] (Uint32.from-long 4294967295l))
+
+  ;; Recompute `s1-occ` and `s2-occ` hierarchy bits of `blas` directly from `dir[]`
+  (defn- rebuild-pyramid-occ! [blas]
+    (let [bd  @(PyramidBlas64.bdim blas)
+          s1d @(PyramidBlas64.s1-dim blas)
+          s2d @(PyramidBlas64.s2-dim blas)
+          z   (u32-z)]
+      (do
+        (cslab-zero! (cslab-arr-ptr (PyramidBlas64.s1-occ blas)) 0 (Array.length (PyramidBlas64.s1-occ blas)))
+        (cslab-zero! (cslab-arr-ptr (PyramidBlas64.s2-occ blas)) 0 (Array.length (PyramidBlas64.s2-occ blas)))
+        (for [bz 0 bd]
+          (for [by 0 bd]
+            (for [bx 0 bd]
+              (let [bi   (PyramidBlas64.brick-index blas bx by bz)
+                    slot @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
+                (when (not (Uint32.= slot z))
+                  (do
+                    (when (> s1d 0)
+                      (let [s1x (/ bx 4) s1y (/ by 4) s1z (/ bz 4)
+                            s1i (+ (* (+ (* s1z s1d) s1y) s1d) s1x)
+                            bit (cblas-child-bit bx by bz)
+                            lo  @(Array.unsafe-nth (PyramidBlas64.s1-occ blas) (* s1i 2))
+                            hi  @(Array.unsafe-nth (PyramidBlas64.s1-occ blas) (+ (* s1i 2) 1))]
+                        (do
+                          (Array.aset! (PyramidBlas64.s1-occ blas) (* s1i 2)       (cblas-set-lo lo bit))
+                          (Array.aset! (PyramidBlas64.s1-occ blas) (+ (* s1i 2) 1) (cblas-set-hi hi bit)))))
+                    (when (> s2d 0)
+                      (let [s2x (/ bx 16) s2y (/ by 16) s2z (/ bz 16)
+                            s2i (+ (* (+ (* s2z s2d) s2y) s2d) s2x)
+                            bit (cblas-child-bit (/ bx 4) (/ by 4) (/ bz 4))
+                            lo  @(Array.unsafe-nth (PyramidBlas64.s2-occ blas) (* s2i 2))
+                            hi  @(Array.unsafe-nth (PyramidBlas64.s2-occ blas) (+ (* s2i 2) 1))]
+                        (do
+                          (Array.aset! (PyramidBlas64.s2-occ blas) (* s2i 2)       (cblas-set-lo lo bit))
+                          (Array.aset! (PyramidBlas64.s2-occ blas) (+ (* s2i 2) 1) (cblas-set-hi hi bit))))))))))))))
+
+  ;; Fast `O(N)` 64-bit `SWAR` `dilate64` + 6-face Union-Find island count (`0`, `1`, or `2+`)
+  (defn count-pyramid-islands [blas solid-only?]
+    (cbphys-islands-c
+      (cslab-arr-ptr (PyramidBlas64.dir blas))
+      (cslab-arr-ptr (PyramidBlas64.headers blas))
+      @(PyramidBlas64.bdim blas)
+      (if solid-only? 1 0)
+      0
+      NULL
+      NULL))
+
+  ;; Split a fractured `PyramidBlas64` (`count >= 2`) in-place:
+  ;;   - Keeps the largest connected island (`island 0`) inside `parent-blas`
+  ;;   - Extracts each severed island (`1 .. kept - 1`) into a new `PyramidBlas64`
+  ;;   - Preserves `FOLD_BIT` on full `4x4x4` bricks (`0` extra `RingPool` slots!)
+  ;;   - Recycles newly-emptied parent bricks back to `ring-pool`!
+  (defn split-pyramid-islands! [parent-blas ring-pool solid-only? max-islands]
+    (let [n-comp (count-pyramid-islands parent-blas solid-only?)]
+      (if (<= n-comp 1)
+        []
+        (let [cap      (if (< max-islands 2) 2 (if (> max-islands 64) 64 max-islands))
+              kept     (if (< n-comp cap) n-comp cap)
+              bd       @(PyramidBlas64.bdim parent-blas)
+              dm       @(PyramidBlas64.dim parent-blas)
+              cw       @(PyramidBlas64.cell-words parent-blas)
+              nbricks  (* (* bd bd) bd)
+              z        (u32-z)
+              ff       (u32-f)
+              masks    (Array.replicate (* (* kept nbricks) 2) &z)
+              vox-cnts (Array.replicate kept &0)
+              tmp-w    (Array.replicate cw &z)
+              children []]
+          (do
+            (ignore (cbphys-islands-c
+                      (cslab-arr-ptr (PyramidBlas64.dir parent-blas))
+                      (cslab-arr-ptr (PyramidBlas64.headers parent-blas))
+                      bd
+                      (if solid-only? 1 0)
+                      kept
+                      (cslab-arr-ptr &masks)
+                      (cblas-int-arr-ptr &vox-cnts)))
+            (for [r 1 kept]
+              (Array.push-back! &children (PyramidBlas64.new ring-pool dm cw)))
+
+            (for [bz 0 bd]
+              (for [by 0 bd]
+                (for [bx 0 bd]
+                  (let [bi     (PyramidBlas64.brick-index parent-blas bx by bz)
+                        pslot  @(Array.unsafe-nth (PyramidBlas64.dir parent-blas) bi)]
+                    (when (not (Uint32.= pslot z))
+                      (let [sev-lo z
+                            sev-hi z]
+                        (do
+                          ;; 1. Materialize severed bits into `children[0 .. kept - 2]`
+                          (for [r 1 kept]
+                            (let [mbase (* (+ (* r nbricks) bi) 2)
+                                  mr-lo @(Array.unsafe-nth &masks mbase)
+                                  mr-hi @(Array.unsafe-nth &masks (+ mbase 1))]
+                              (when (not (and (Uint32.= mr-lo z) (Uint32.= mr-hi z)))
+                                (let [child (Array.unsafe-nth &children (- r 1))]
+                                  (do
+                                    (set! sev-lo (Uint32.bit-or sev-lo mr-lo))
+                                    (set! sev-hi (Uint32.bit-or sev-hi mr-hi))
+                                    (if (and (cblas-fold? pslot) (and (Uint32.= mr-lo ff) (Uint32.= mr-hi ff)))
+                                      ;; Lossless O(1) `FOLD_BIT` transfer (`0` RingPool slots!)
+                                      (PyramidBlas64.set-folded-brick! child ring-pool bx by bz (cblas-payload30 pslot))
+                                      ;; Unfolded brick -> copy exact cell words & header flags for set bits
+                                      (let [ppid (cblas-payload-int pslot)
+                                            phb  (* ppid 8)
+                                            pslo @(Array.unsafe-nth (PyramidBlas64.headers parent-blas) (+ phb 2))
+                                            pshi @(Array.unsafe-nth (PyramidBlas64.headers parent-blas) (+ phb 3))
+                                            palo @(Array.unsafe-nth (PyramidBlas64.headers parent-blas) (+ phb 4))
+                                            pahi @(Array.unsafe-nth (PyramidBlas64.headers parent-blas) (+ phb 5))]
+                                        (do
+                                          (for [bit 0 64]
+                                            (when (cblas-bit? mr-lo mr-hi bit)
+                                              (let [lx (Int.bit-and bit 3)
+                                                    ly (Int.bit-and (Int.bit-shift-right bit 2) 3)
+                                                    lz (Int.bit-and (Int.bit-shift-right bit 4) 3)]
+                                                (do
+                                                  (for [w 0 cw]
+                                                    (Array.aset! &tmp-w w (RingPool.read-word ring-pool ppid (+ (* bit cw) w))))
+                                                  (PyramidBlas64.set-words! child ring-pool
+                                                                            (+ (* bx 4) lx) (+ (* by 4) ly) (+ (* bz 4) lz)
+                                                                            &tmp-w
+                                                                            (cblas-bit? pslo pshi bit)
+                                                                            (cblas-bit? palo pahi bit)
+                                                                            false)))))
+                                          (ignore (PyramidBlas64.try-fold-or-free-brick! child ring-pool bx by bz))))))))))
+
+                          ;; 2. Clear severed bits from `parent-blas` and recycle newly-empty bricks!
+                          (when (not (and (Uint32.= sev-lo z) (Uint32.= sev-hi z)))
+                            (if (cblas-fold? pslot)
+                              (Array.aset! (PyramidBlas64.dir parent-blas) bi z)
+                              (let [ppid (cblas-payload-int pslot)
+                                    phb  (* ppid 8)
+                                    nslo (Uint32.bit-not sev-lo)
+                                    nshi (Uint32.bit-not sev-hi)
+                                    polo @(Array.unsafe-nth (PyramidBlas64.headers parent-blas) (+ phb 0))
+                                    pohi @(Array.unsafe-nth (PyramidBlas64.headers parent-blas) (+ phb 1))
+                                    pslo @(Array.unsafe-nth (PyramidBlas64.headers parent-blas) (+ phb 2))
+                                    pshi @(Array.unsafe-nth (PyramidBlas64.headers parent-blas) (+ phb 3))
+                                    palo @(Array.unsafe-nth (PyramidBlas64.headers parent-blas) (+ phb 4))
+                                    pahi @(Array.unsafe-nth (PyramidBlas64.headers parent-blas) (+ phb 5))]
+                                (do
+                                  (for [bit 0 64]
+                                    (when (cblas-bit? sev-lo sev-hi bit)
+                                      (for [w 0 cw]
+                                        (RingPool.write-word! ring-pool ppid (+ (* bit cw) w) z))))
+                                  (Array.aset! (PyramidBlas64.headers parent-blas) (+ phb 0) (Uint32.bit-and polo nslo))
+                                  (Array.aset! (PyramidBlas64.headers parent-blas) (+ phb 1) (Uint32.bit-and pohi nshi))
+                                  (Array.aset! (PyramidBlas64.headers parent-blas) (+ phb 2) (Uint32.bit-and pslo nslo))
+                                  (Array.aset! (PyramidBlas64.headers parent-blas) (+ phb 3) (Uint32.bit-and pshi nshi))
+                                  (Array.aset! (PyramidBlas64.headers parent-blas) (+ phb 4) (Uint32.bit-and palo nslo))
+                                  (Array.aset! (PyramidBlas64.headers parent-blas) (+ phb 5) (Uint32.bit-and pahi nshi))
+                                  (ignore (PyramidBlas64.try-fold-or-free-brick! parent-blas ring-pool bx by bz)))))))))))))
+
+            (rebuild-pyramid-occ! parent-blas)
+            children)))))
+
+  ;; Compute exact 5-tier `WorldPos128` center-of-mass of a parent or severed fragment
+  ;; given the BLAS geometric center `blas-center-wpos`, orientation `blas-rot`, and `BlasMassProps`!
+  (defn fragment-world-com [blas-center-wpos blas-rot mass-props]
+    (let [world-offset (Quaternion.rotate blas-rot (BlasMassProps.com mass-props))]
+      (WorldPos128.add-vec blas-center-wpos &world-offset)))
+
+  ;; Pure 64-bit `SWAR` 1D axis-projection tight voxel bounds + `O(1)` void-slab bisect detector!
+  (defn slab-bounds [blas solid-only?]
+    (let [info (Array.replicate 9 &0)]
+      (do
+        (cbphys-axis-proj-c
+          (cslab-arr-ptr (PyramidBlas64.dir blas))
+          (cslab-arr-ptr (PyramidBlas64.headers blas))
+          @(PyramidBlas64.bdim blas)
+          (if solid-only? 1 0)
+          (cblas-int-arr-ptr &info))
+        (BlasSlabBounds.init
+          (= @(Array.unsafe-nth &info 0) 1)
+          @(Array.unsafe-nth &info 1)
+          @(Array.unsafe-nth &info 2)
+          @(Array.unsafe-nth &info 3)
+          @(Array.unsafe-nth &info 4)
+          @(Array.unsafe-nth &info 5)
+          @(Array.unsafe-nth &info 6)
+          @(Array.unsafe-nth &info 7)
+          @(Array.unsafe-nth &info 8)))))
+)

@@ -1,0 +1,284 @@
+;; =============================================================================
+;; carp-blas-physics / test/blas_physics_test.carp
+;; `--log-memory` Verification Suite for Bitplane + `FOLD_BIT` Inertia Tensors,
+;; `SWAR` `dilate64` Union-Find Fracture Splitting, and Dual-BLAS Narrowphase
+;; =============================================================================
+
+(load "Test.carp")
+(use Test)
+(load "../carp-blas-physics.carp")
+
+(use Double)
+(use Vector3)
+(use Quaternion)
+
+(defn near? [a b eps]
+  (< (Double.abs (- a b)) eps))
+
+(defn main []
+  (let [state (Test.State.init 0 0)]
+    (do
+      ;; 1. Exact Analytical Box Mass & `3x3` Inertia Tensor (`TreeBlas64` vs `PyramidBlas64`, Folded vs Unfolded!)
+      ;;    `16^3` cube at `vsize = 0.25 m` => `L = 4.0 m`, `density = 1000.0 kg/m^3`
+      ;;    `M = 64000.0 kg`, `I_xx = I_yy = I_zz = (1/12) * 64000 * (4^2 + 4^2) = 170666.66666666666`!
+      (let [npool (SlabPool.new 3 64 128)
+            lpool (SlabPool.new 1 64 128)
+            tree  (TreeBlas64.new 2 1) ;; depth 2 => 16^3
+            rpool (RingPool.new 256 64)
+            pblas (PyramidBlas64.new &rpool 16 4)]
+        (do
+          (TreeBlas64.fill-uniform-u32! &tree &npool &lpool (Uint32.from-long 1l))
+          (for [bz 0 4]
+            (for [by 0 4]
+              (for [bx 0 4]
+                (FvmMatter.set-folded-brick! &pblas &rpool bx by bz 1 false))))
+
+          (let [tp      (BlasInertia.from-tree &tree &npool 0.25 1000.0)
+                pp-fold (BlasInertia.from-pyramid &pblas true 0.25 1000.0)
+                i-exact (/ (* 64000.0 32.0) 12.0)]
+            (do
+              (set! state (Test.assert-equal &state 4096l @(BlasMassProps.voxel-count &tp)
+                            "TreeBlas64 FOLD_BIT 16^3 cube reports exact 4096 voxels"))
+              (set! state (Test.assert-true &state (near? @(BlasMassProps.mass &tp) 64000.0 0.0001)
+                            "TreeBlas64 mass matches analytical 64,000 kg"))
+              (set! state (Test.assert-true &state (near? @(Array.unsafe-nth (BlasMassProps.i-com &tp) 0) i-exact 0.0001)
+                            "TreeBlas64 I_xx matches continuous (1/12)*M*(L^2+L^2) to 1e-4"))
+              (set! state (Test.assert-true &state (near? @(Array.unsafe-nth (BlasMassProps.i-com &pp-fold) 0) i-exact 0.0001)
+                            "PyramidBlas64 FOLD_BIT I_xx matches continuous (1/12)*M*(L^2+L^2) to 1e-4"))
+              (set! state (Test.assert-true &state (< (Vector3.mag (BlasMassProps.com &pp-fold)) 0.000001)
+                            "Symmetric 16^3 cube CoM sits at exact geometric origin (0,0,0)"))
+
+              ;; Unfold corner brick `(0,0,0)` into 64 fine bitplane voxels and verify invariance + I * I_inv == 1!
+              (ignore (FvmMatter.unfold-brick! &pblas &rpool 0 0 0))
+              (let [pp-mix (BlasInertia.from-pyramid &pblas true 0.25 1000.0)
+                    i00    @(Array.unsafe-nth (BlasMassProps.i-com &pp-mix) 0)
+                    inv00  @(Array.unsafe-nth (BlasMassProps.i-inv &pp-mix) 0)]
+                (do
+                  (set! state (Test.assert-true &state (near? i00 i-exact 0.0001)
+                                "Mixed FOLD_BIT + unfolded 64-bitplane inertia equals folded analytical value"))
+                  (set! state (Test.assert-true &state (near? (* i00 inv00) 1.0 0.000001)
+                                "I_com * I_inv == Identity"))))))
+
+          ;; Verify `solid-only? = true` ignores folded liquid water bricks (`mat 2, is-liq = true`)!
+          (FvmMatter.set-folded-brick! &pblas &rpool 3 3 3 2 true)
+          (let [pp-sol (BlasInertia.from-pyramid &pblas true 0.25 1000.0)]
+            (set! state (Test.assert-equal &state 4032l @(BlasMassProps.voxel-count &pp-sol)
+                          "solid-only? = true excludes FOLD_BIT liquid bricks from rigid-body inertia")))
+
+          (TreeBlas64.clear! &tree &npool &lpool)
+          (PyramidBlas64.clear! &pblas &rpool)))
+
+      ;; 2. `SWAR` `dilate64` + 6-Face Union-Find Fracture Detection & Lossless `FOLD_BIT` Island Splitting!
+      (let [rpool   (RingPool.new 256 128)
+            pblas   (PyramidBlas64.new &rpool 32 4) ;; 32^3 (`bdim = 8`)
+            sol-c   (FvmCell.init 1 0 0 65535 0 0)
+            mt-c    (FvmCell.empty)]
+        (do
+          ;; Left heavy head: `2x2x2 = 8` FOLD_BIT rock bricks (`512` solid voxels) at `bx in 1..2, by in 3..4, bz in 3..4`
+          (for [bz 3 5]
+            (for [by 3 5]
+              (for [bx 1 3]
+                (FvmMatter.set-folded-brick! &pblas &rpool bx by bz 1 false))))
+          ;; Right smaller head: `1x2x2 = 4` FOLD_BIT rock bricks (`256` solid voxels) at `bx = 6, by in 3..4, bz in 3..4`
+          (for [bz 3 5]
+            (for [by 3 5]
+              (FvmMatter.set-folded-brick! &pblas &rpool 6 by bz 1 false)))
+          ;; Thin 12-voxel rock bridge connecting `vx = 12..23` (`bx = 3..5`) at `(vy = 14, vz = 14)`
+          (for [vx 12 24]
+            (FvmMatter.set-cell! &pblas &rpool vx 14 14 &sol-c false))
+
+          (set! state (Test.assert-equal &state 1 (BlasFracture.count-pyramid-islands &pblas true)
+                        "Intact asymmetric dumbbell with 1-voxel neck detects as 1 connected island"))
+
+          ;; Sever 4 voxels in the middle of the bridge (`vx = 16..19`, i.e. all 4 voxels in brick `bx = 4`)!
+          (for [vx 16 20]
+            (FvmMatter.set-cell! &pblas &rpool vx 14 14 &mt-c false))
+
+          (set! state (Test.assert-equal &state 2 (BlasFracture.count-pyramid-islands &pblas true)
+                        "Severing 4 neck voxels immediately triggers 2 disconnected islands"))
+
+          (let [frags   (BlasFracture.split-pyramid-islands! &pblas &rpool true 8)
+                n-frags (Array.length &frags)]
+            (do
+              (set! state (Test.assert-equal &state 1 n-frags
+                            "split-pyramid-islands! spawns 1 severed child PyramidBlas64"))
+              (let [child   (Array.unsafe-nth &frags 0)
+                    p-props (BlasInertia.from-pyramid &pblas true 0.05 2500.0)
+                    c-props (BlasInertia.from-pyramid child true 0.05 2500.0)
+                    anchor  (WorldPos128.from-sectors 100000l 0l 0l 12.0 0.0 0.0)
+                    rot0    (Quaternion.identity)
+                    p-wcom  (BlasFracture.fragment-world-com &anchor &rot0 &p-props)
+                    c-wcom  (BlasFracture.fragment-world-com &anchor &rot0 &c-props)
+                    sep     (WorldPos128.delta &c-wcom &p-wcom)]
+                (do
+                  (set! state (Test.assert-equal &state 516l @(BlasMassProps.voxel-count &p-props)
+                                "Parent retains larger 516-voxel island"))
+                  (set! state (Test.assert-equal &state 260l @(BlasMassProps.voxel-count &c-props)
+                                "Child receives exact 260-voxel severed island (0 voxels lost!)"))
+                  (set! state (Test.assert-equal &state 8 (PyramidBlas64.folded-brick-count &pblas)
+                                "Parent preserves all 8 FOLD_BIT interior bricks without unfolding"))
+                  (set! state (Test.assert-equal &state 4 (PyramidBlas64.folded-brick-count child)
+                                "Severed child preserves all 4 FOLD_BIT interior bricks (0 extra RingPool slots!)"))
+                  (set! state (Test.assert-true &state (> @(Vector3.x &sep) 0.75)
+                                "5-tier WorldPos128 fragment CoMs separate cleanly at planetary orbit"))
+                  (PyramidBlas64.clear! child &rpool)))
+              (PyramidBlas64.clear! &pblas &rpool)
+              (set! state (Test.assert-equal &state 0 (RingPool.live-count &rpool)
+                            "Parent + fractured child release 100% of RingPool slots"))))))
+
+      ;; 3. Direct Surface-Strided Dual-`PyramidBlas64` Rotated Voxel-vs-Voxel Narrowphase!
+      (let [rpool  (RingPool.new 256 64)
+            box-a  (PyramidBlas64.new &rpool 16 4) ;; `16 * 0.1m = 1.6m` cube (`hext = 0.8m`)
+            box-b  (PyramidBlas64.new &rpool 16 4)
+            rot-a  (Quaternion.from-axis-angle (Vector3.normalize &(Vector3.init 1.0 0.5 0.8)) 0.55)
+            rot-b  (Quaternion.identity)]
+        (do
+          (for [bz 0 4]
+            (for [by 0 4]
+              (for [bx 0 4]
+                (do
+                  (FvmMatter.set-folded-brick! &box-a &rpool bx by bz 1 false)
+                  (FvmMatter.set-folded-brick! &box-b &rpool bx by bz 1 false)))))
+
+          (let [hits-overlap (BlasNarrowphase.collide-pyramids
+                               &box-a &(Vector3.init 0.0 1.45 0.0) &rot-a 0.1
+                               &box-b &(Vector3.init 0.0 0.0 0.0)  &rot-b 0.1
+                               true 32)
+                hits-apart   (BlasNarrowphase.collide-pyramids
+                               &box-a &(Vector3.init 0.0 3.50 0.0) &rot-a 0.1
+                               &box-b &(Vector3.init 0.0 0.0 0.0)  &rot-b 0.1
+                               true 32)]
+            (do
+              (set! state (Test.assert-true &state (> (Array.length &hits-overlap) 0)
+                            "Rotated overlapping FOLD_BIT PyramidBlas64 cubes generate voxel contacts"))
+              (let [c0 (Array.unsafe-nth &hits-overlap 0)]
+                (set! state (Test.assert-true &state (> @(Vector3.y (BlasContact.normal c0)) 0.5)
+                              "Voxel occupancy-gradient contact normal points upward (+Y) from B -> A")))
+              (set! state (Test.assert-equal &state 0 (Array.length &hits-apart)
+                            "Separated PyramidBlas64 cubes generate 0 contacts"))))
+
+          (PyramidBlas64.clear! &box-a &rpool)
+          (PyramidBlas64.clear! &box-b &rpool)
+          (set! state (Test.assert-equal &state 0 (RingPool.live-count &rpool)
+                        "Narrowphase test PyramidBlas64 instances release 100% of RingPool slots"))))
+
+      ;; 4. Multi-Scale (`1.0m` Coarse vs `0.10m` Fine) Order-Symmetric Sub-Voxel Narrowphase!
+      (let [rpool (RingPool.new 64 64)
+            big   (PyramidBlas64.new &rpool 16 1) ;; `16 * 1.0m = 16.0m` cube (`[-8..+8]m`)
+            tiny  (PyramidBlas64.new &rpool 16 1) ;; `16 * 0.1m = 1.6m` shard (`[-0.8..+0.8]m`)
+            q0    (Quaternion.identity)]
+        (do
+          (for [bz 0 4]
+            (for [by 0 4]
+              (for [bx 0 4]
+                (PyramidBlas64.set-folded-brick! &big &rpool bx by bz (Uint32.from-long 1l)))))
+          ;; Make `tiny` a thin 1-brick (`0.4m`) plate at center `(bx=2, by=2, bz=2)` -> `[0..0.4m]` local!
+          ;; A coarse `1.0m` center loop would miss a `0.4m` plate completely without fine-into-coarse auto-swap!
+          (PyramidBlas64.set-folded-brick! &tiny &rpool 2 2 2 (Uint32.from-long 2l))
+
+          ;; Place `tiny` so its `[0..0.4m]` brick grazes `0.04m` inside `big`'s `+Y = +8.0m` top face (`pos_y = 7.96m`)!
+          (let [p-big  (Vector3.init 0.0 0.0 0.0)
+                p-tiny (Vector3.init 0.35 7.96 0.35)
+                c-ftoc (BlasNarrowphase.collide-pyramids &tiny &p-tiny &q0 0.1 &big &p-big &q0 1.0 false 16)
+                c-ctof (BlasNarrowphase.collide-pyramids &big &p-big &q0 1.0 &tiny &p-tiny &q0 0.1 false 16)]
+            (do
+              (set! state (Test.assert-true &state (> (Array.length &c-ftoc) 0)
+                            "Fine-vs-coarse narrowphase detects thin 0.4m shard against 1.0m geode"))
+              (set! state (Test.assert-equal &state (Array.length &c-ftoc) (Array.length &c-ctof)
+                            "Coarse-vs-fine argument order produces identical contact count (auto-swap symmetry!)"))
+              (let [h1 (Array.unsafe-nth &c-ftoc 0)
+                    h2 (Array.unsafe-nth &c-ctof 0)
+                    dp (Vector3.dot (BlasContact.normal h1) (BlasContact.normal h2))]
+                (do
+                  (set! state (Test.assert-true &state (< dp -0.999)
+                                "Swapped multi-scale contact normals are exact anti-parallel (+Y vs -Y)"))
+                  (set! state (Test.assert-true &state (< @(BlasContact.depth h1) 0.15)
+                                "Sub-voxel graze reports smooth <0.15m penetration depth instead of flat 0.55m"))))))
+          (PyramidBlas64.clear! &big &rpool)
+          (PyramidBlas64.clear! &tiny &rpool)))
+
+      ;; 5. `1D SWAR` Axis-Projection Tight Bounds & `O(1)` Void-Slab Bisect Pre-Filter!
+      (let [rpool (RingPool.new 64 64)
+            pblas (PyramidBlas64.new &rpool 32 1)]
+        (do
+          (PyramidBlas64.set-folded-brick! &pblas &rpool 1 3 4 (Uint32.from-long 1l)) ;; vx = 4..7
+          (PyramidBlas64.set-folded-brick! &pblas &rpool 5 3 4 (Uint32.from-long 1l)) ;; vx = 20..23 (gap at vx = 8..19!)
+          (let [sb (BlasFracture.slab-bounds &pblas false)]
+            (do
+              (set! state (Test.assert-equal &state 4 @(BlasSlabBounds.min-x &sb)
+                            "1D SWAR axis projection finds exact tight min_x == 4"))
+              (set! state (Test.assert-equal &state 23 @(BlasSlabBounds.max-x &sb)
+                            "1D SWAR axis projection finds exact tight max_x == 23"))
+              (set! state (Test.assert-equal &state 0 @(BlasSlabBounds.split-axis &sb)
+                            "1D SWAR detects void-slab bisect along X axis (axis 0) in O(1)"))
+              (set! state (Test.assert-equal &state 8 @(BlasSlabBounds.split-coord &sb)
+                            "1D SWAR reports exact first void-slab plane x == 8"))))
+          (PyramidBlas64.clear! &pblas &rpool)))
+
+      ;; 6. `BlasDynamics` 6-DOF Lie-Poisson Dzhanibekov Flip & Grazing Voxel Contact Spin-Up!
+      (let [rpool (RingPool.new 64 128)
+            thnd  (PyramidBlas64.new &rpool 16 1)
+            wall  (PyramidBlas64.new &rpool 16 1)
+            shrd  (PyramidBlas64.new &rpool 16 1)
+            q0    (Quaternion.identity)
+            zero3 (Vector3.init 0.0 0.0 0.0)]
+        (do
+          ;; Triaxial T-handle in `16^3`: long stem along Y (`by=0..3, bx=1, bz=1`), crossbar along X (`bx=0..2, by=2, bz=1`)
+          (for [by 0 4]
+            (PyramidBlas64.set-folded-brick! &thnd &rpool 1 by 1 (Uint32.from-long 1l)))
+          (PyramidBlas64.set-folded-brick! &thnd &rpool 0 2 1 (Uint32.from-long 1l))
+          (PyramidBlas64.set-folded-brick! &thnd &rpool 2 2 1 (Uint32.from-long 1l))
+
+          (let [w0   (Vector3.init 6.0 0.12 0.10)
+                body (BlasDynamics.body-from-pyramid
+                       0 0 &thnd false &zero3 &q0 &zero3 &w0 0.25 1000.0 0.5 0.4 false)
+                l0   @(BlasRigidBody.ang-mom &body)
+                lm0  (Vector3.mag &l0)
+                lhat (Vector3.normalize &l0)
+                min-e2 1.0]
+            (do
+              (for [s 0 450]
+                (do
+                  (BlasDynamics.step-body! &body &zero3 &zero3 0.01)
+                  (let [e2 (Quaternion.rotate (BlasRigidBody.rot &body) &(Vector3.init 1.0 0.0 0.0))
+                        d  (Vector3.dot &e2 &lhat)]
+                    (when (< d min-e2) (set! min-e2 d)))))
+              (let [lm1 (Vector3.mag (BlasRigidBody.ang-mom &body))]
+                (do
+                  (set! state (Test.assert-true &state (< min-e2 -0.85)
+                                "BlasDynamics Lie-Poisson integrator reproduces spontaneous 180-deg Dzhanibekov flip"))
+                  (set! state (Test.assert-true &state (near? lm0 lm1 0.000001)
+                                "BlasDynamics Lie-Poisson integrator conserves |L_world| to < 1e-6"))))))
+
+          ;; Off-center grazing bounce of `shrd` (`0.1m` voxels) off static `wall` (`1.0m` voxels)!
+          (for [bz 0 4]
+            (for [by 0 4]
+              (for [bx 0 4]
+                (PyramidBlas64.set-folded-brick! &wall &rpool bx by bz (Uint32.from-long 1l)))))
+          (for [bx 1 4]
+            (PyramidBlas64.set-folded-brick! &shrd &rpool bx 1 2 (Uint32.from-long 2l)))
+
+          (let [p-wall (Vector3.init 0.0 0.0 0.0)
+                p-shrd (Vector3.init 0.0 8.32 0.0)
+                v-in   (Vector3.init 6.0 -8.0 0.0)
+                b-wall (BlasDynamics.body-from-pyramid
+                         0 0 &wall false &p-wall &q0 &zero3 &zero3 1.0 2000.0 0.65 0.5 true)
+                b-shrd (BlasDynamics.body-from-pyramid
+                         1 1 &shrd false &p-shrd &q0 &v-in &zero3 0.1 2000.0 0.65 0.5 false)
+                cts    (BlasNarrowphase.collide-pyramids
+                         &shrd &p-shrd &q0 0.1 &wall &p-wall &q0 1.0 false 32)
+                jn     (BlasDynamics.resolve-contacts! &b-shrd &b-wall &cts 0.005 0.6)]
+            (do
+              (set! state (Test.assert-true &state (> jn 0.0)
+                            "BlasDynamics.resolve-contacts! applies positive normal bounce impulse"))
+              (set! state (Test.assert-true &state (> @(Vector3.y (BlasRigidBody.vel &b-shrd)) 2.0)
+                            "Dynamic shard rebounds upward (+Y) off static 1.0m voxel wall"))
+              (set! state (Test.assert-true &state (> (Vector3.mag (BlasRigidBody.omega &b-shrd)) 0.2)
+                            "Grazing off-center voxel impact + Coulomb friction induces 6-DOF spin"))))
+
+          (PyramidBlas64.clear! &thnd &rpool)
+          (PyramidBlas64.clear! &wall &rpool)
+          (PyramidBlas64.clear! &shrd &rpool)))
+
+      (Test.print-test-results &state)
+      (if (> @(Test.State.failed &state) 0) 1 0))))

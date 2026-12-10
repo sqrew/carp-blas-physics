@@ -1,0 +1,86 @@
+;; =============================================================================
+;; carp-blas-physics / blas_narrowphase.carp
+;; Direct Surface-Strided Dual-`PyramidBlas64` Rotated Voxel-vs-Voxel Narrowphase
+;; Contact Generator (Zero Convex-Hull / Mesh Baking!)
+;; =============================================================================
+
+(deftemplate cbphys-collide-c (Fn [(Ptr Uint32) (Ptr Uint32) Int (Ptr Double)
+                                   (Ptr Uint32) (Ptr Uint32) Int (Ptr Double)
+                                   Int Int (Ptr Double)] Int)
+  "int $NAME(uint32_t* dA, uint32_t* hA, int bA, double* pA,
+             uint32_t* dB, uint32_t* hB, int bB, double* pB,
+             int so, int mc, double* out_c)"
+  "$DECL { return cbphys_collide_pyramids(dA, hA, bA, pA, dB, hB, bB, pB, so, mc, out_c); }")
+
+(deftype BlasContact [
+  point  (Vector3 Double) ;; Contact point in caller's rebased/world frame
+  normal (Vector3 Double) ;; Unit contact normal pointing from B -> A (pushes A out of B)
+  depth  Double           ;; Penetration depth (meters)
+])
+
+(defmodule BlasNarrowphase
+  (defn- pack-pose [pos rot vs]
+    (let [ir (Quaternion.conjugate rot)
+          p  (Array.replicate 12 &0.0)]
+      (do
+        (Array.aset! &p 0  @(Vector3.x pos))
+        (Array.aset! &p 1  @(Vector3.y pos))
+        (Array.aset! &p 2  @(Vector3.z pos))
+        (Array.aset! &p 3  @(Quaternion.x rot))
+        (Array.aset! &p 4  @(Quaternion.y rot))
+        (Array.aset! &p 5  @(Quaternion.z rot))
+        (Array.aset! &p 6  @(Quaternion.w rot))
+        (Array.aset! &p 7  @(Quaternion.x &ir))
+        (Array.aset! &p 8  @(Quaternion.y &ir))
+        (Array.aset! &p 9  @(Quaternion.z &ir))
+        (Array.aset! &p 10 @(Quaternion.w &ir))
+        (Array.aset! &p 11 (if (> vs 0.000000001) vs 0.01))
+        p)))
+
+  ;; Generate up to `max-contacts` voxel-level contacts between two oriented `PyramidBlas64` bodies!
+  ;; Automatically skips completely buried `FOLD_BIT` interior bricks for `O(surface)` speed.
+  (defn collide-pyramids [blas-a pos-a rot-a vs-a blas-b pos-b rot-b vs-b solid-only? max-contacts]
+    (let [mc (if (< max-contacts 1) 1 (if (> max-contacts 256) 256 max-contacts))]
+      (let [pose-a (pack-pose pos-a rot-a vs-a)
+            pose-b (pack-pose pos-b rot-b vs-b)
+            raw-c  (Array.replicate (* mc 7) &0.0)
+            n      (cbphys-collide-c
+                     (cslab-arr-ptr (PyramidBlas64.dir blas-a))
+                     (cslab-arr-ptr (PyramidBlas64.headers blas-a))
+                     @(PyramidBlas64.bdim blas-a)
+                     (cblas-dbl-arr-ptr &pose-a)
+                     (cslab-arr-ptr (PyramidBlas64.dir blas-b))
+                     (cslab-arr-ptr (PyramidBlas64.headers blas-b))
+                     @(PyramidBlas64.bdim blas-b)
+                     (cblas-dbl-arr-ptr &pose-b)
+                     (if solid-only? 1 0)
+                     mc
+                     (cblas-dbl-arr-ptr &raw-c))
+            out    []]
+        (do
+          (for [i 0 n]
+            (let [b (* i 7)]
+              (Array.push-back! &out
+                (BlasContact.init
+                  (Vector3.init @(Array.unsafe-nth &raw-c (+ b 0))
+                                @(Array.unsafe-nth &raw-c (+ b 1))
+                                @(Array.unsafe-nth &raw-c (+ b 2)))
+                  (Vector3.init @(Array.unsafe-nth &raw-c (+ b 3))
+                                @(Array.unsafe-nth &raw-c (+ b 4))
+                                @(Array.unsafe-nth &raw-c (+ b 5)))
+                  @(Array.unsafe-nth &raw-c (+ b 6))))))
+          out))))
+
+  ;; Convenience overload reading `(pos, rot, voxel-size)` directly from two `TlasIndex` instance slots!
+  (defn collide-tlas-instances [tlas inst-a blas-a inst-b blas-b solid-only? max-contacts]
+    (let [n (Array.length (TlasIndex.entries tlas))]
+      (if (or (< inst-a 0) (or (< inst-b 0) (or (>= inst-a n) (>= inst-b n))))
+        []
+        (let [ea (Array.unsafe-nth (TlasIndex.entries tlas) inst-a)
+              eb (Array.unsafe-nth (TlasIndex.entries tlas) inst-b)]
+          (if (or (not @(TlasEntry.active ea)) (not @(TlasEntry.active eb)))
+            []
+            (collide-pyramids blas-a (TlasEntry.pos ea) (TlasEntry.rot ea) @(TlasEntry.voxel-size ea)
+                              blas-b (TlasEntry.pos eb) (TlasEntry.rot eb) @(TlasEntry.voxel-size eb)
+                              solid-only? max-contacts))))))
+)

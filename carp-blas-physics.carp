@@ -1,0 +1,12 @@
+;; =============================================================================
+;; carp-blas-physics / carp-blas-physics.carp
+;; Bitwise Rigid-Body Mechanics over `TreeBlas64` & `PyramidBlas64`:
+;;   - `blas_inertia.carp`     : Loop-free 64-bit bitplane `POPCNT` + `FOLD_BIT` `3x3` inertia tensor
+;;   - `blas_fracture.carp`    : Re-entrant `SWAR` `dilate64` + 6-face Union-Find island splitting
+;;   - `blas_narrowphase.carp` : Direct surface-strided dual-`PyramidBlas64` voxel narrowphase
+;; =============================================================================
+
+(load "blas_inertia.carp")
+(load "blas_fracture.carp")
+(load "blas_narrowphase.carp")
+(load "blas_dynamics.carp")

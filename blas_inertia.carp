@@ -1,0 +1,91 @@
+;; =============================================================================
+;; carp-blas-physics / blas_inertia.carp
+;; Loop-Free 64-Bit Bitplane `POPCNT` + `FOLD_BIT` Solid-Cube Mass, Center of
+;; Mass, and Exact Parallel-Axis `3x3` Inertia Tensor (`TreeBlas64` & `PyramidBlas64`)
+;; =============================================================================
+
+(load-once "../carp-fvm/carp-fvm.carp")
+(relative-include "blas_phys_bits.h")
+
+(use Double)
+(use Vector3)
+(use Quaternion)
+
+(deftemplate cbphys-pyr-props-c (Fn [(Ptr Uint32) (Ptr Uint32) Int Int Double Double (Ptr Double)] Long)
+  "long $NAME(uint32_t* dir, uint32_t* hdr, int bdim, int solid_only, double vs, double dens, double* out_d)"
+  "$DECL { return (long)cbphys_pyramid_mass_props(dir, hdr, bdim, solid_only, vs, dens, out_d); }")
+
+(deftemplate cbphys-tree-props-c (Fn [(Ptr Uint32) Uint32 Uint32 Uint32 Int Double Double (Ptr Double)] Long)
+  "long $NAME(uint32_t* nw, uint32_t rlo, uint32_t rhi, uint32_t rptr, int dep, double vs, double dens, double* out_d)"
+  "$DECL { return (long)cbphys_tree_mass_props(nw, rlo, rhi, rptr, dep, vs, dens, out_d); }")
+
+;; ECS-friendly mass & inertia tensor component (`implements zero` for `carp-ecs-lite`)
+(deftype BlasMassProps [
+  voxel-count Long
+  mass        Double
+  com         (Vector3 Double) ;; Meters relative to BLAS geometric center `[-hext .. +hext]^3`
+  i-com       (Array Double)   ;; 3x3 row-major inertia tensor around CoM (9 doubles)
+  i-inv       (Array Double)   ;; 3x3 row-major inverse inertia tensor around CoM (9 doubles)
+])
+
+(defmodule BlasMassProps
+  (defn zero []
+    (BlasMassProps.init
+      0l
+      0.0
+      (Vector3.init 0.0 0.0 0.0)
+      [1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0]
+      [1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0]))
+  (implements zero BlasMassProps.zero)
+)
+
+(defmodule BlasInertia
+  (defn- unpack-props [n out-d]
+    (let [icom (Array.replicate 9 &0.0)
+          iinv (Array.replicate 9 &0.0)]
+      (do
+        (for [k 0 9]
+          (do
+            (Array.aset! &icom k @(Array.unsafe-nth out-d (+ 4 k)))
+            (Array.aset! &iinv k @(Array.unsafe-nth out-d (+ 13 k)))))
+        (BlasMassProps.init
+          n
+          @(Array.unsafe-nth out-d 0)
+          (Vector3.init @(Array.unsafe-nth out-d 1)
+                        @(Array.unsafe-nth out-d 2)
+                        @(Array.unsafe-nth out-d 3))
+          icom
+          iinv))))
+
+  ;; Compute exact mass, local CoM, `I_com`, and `I_inv` for a `PyramidBlas64`
+  ;; (`solid-only? = true` counts only solid matter bricks/bits, ignoring liquid/gas!)
+  (defn from-pyramid [blas solid-only? voxel-size density]
+    (let [out-d (Array.replicate 22 &0.0)
+          vs    (if (> voxel-size 0.000000001) voxel-size 0.01)
+          dens  (if (> density 0.000001) density 1000.0)
+          n     (cbphys-pyr-props-c
+                  (cslab-arr-ptr (PyramidBlas64.dir blas))
+                  (cslab-arr-ptr (PyramidBlas64.headers blas))
+                  @(PyramidBlas64.bdim blas)
+                  (if solid-only? 1 0)
+                  vs
+                  dens
+                  (cblas-dbl-arr-ptr &out-d))]
+      (unpack-props n &out-d)))
+
+  ;; Compute exact mass, local CoM, `I_com`, and `I_inv` for an arbitrary-depth `TreeBlas64` (`4^3..16384^3`!)
+  (defn from-tree [tree node-pool voxel-size density]
+    (let [out-d (Array.replicate 22 &0.0)
+          vs    (if (> voxel-size 0.000000001) voxel-size 0.01)
+          dens  (if (> density 0.000001) density 1000.0)
+          n     (cbphys-tree-props-c
+                  (SlabPool.raw-ptr node-pool)
+                  @(TreeBlas64.root-lo tree)
+                  @(TreeBlas64.root-hi tree)
+                  @(TreeBlas64.root-ptr tree)
+                  @(TreeBlas64.depth tree)
+                  vs
+                  dens
+                  (cblas-dbl-arr-ptr &out-d))]
+      (unpack-props n &out-d)))
+)
