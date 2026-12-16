@@ -12,6 +12,19 @@
   "void $NAME(uint32_t* dir, uint32_t* hdr, int bdim, int solid_only, int* out_info)"
   "$DECL { cbphys_axis_project_pyramid(dir, hdr, bdim, solid_only, out_info); }")
 
+(deftemplate cbphys-plan-refine-c (Fn [Int Int Int Int Int Int Int Double Int (Ptr Double)] Int)
+  "int $NAME(int mnx, int mxx, int mny, int mxy, int mnz, int mxz, int pdim, double pvs, int single_c, double* out5)"
+  "$DECL { return cbphys_plan_tight_refinement(mnx, mxx, mny, mxy, mnz, mxz, pdim, pvs, single_c, out5); }")
+
+(deftemplate cbphys-eval-resample-brick-c
+  (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int Int
+       Double Double Double Double Double Int
+       Int Int Int (Ptr Uint32) (Ptr Uint32)] Int)
+  "int $NAME(uint32_t* sdir, uint32_t* shdr, uint32_t* pool, int sdim, int sbdim,
+             double pvs, double bcx, double bcy, double bcz, double nvs, int facets,
+             int dbx, int dby, int dbz, uint32_t* info5, uint32_t* words64)"
+  "$DECL { return cbphys_eval_resampled_brick(sdir, shdr, pool, sdim, sbdim, pvs, bcx, bcy, bcz, nvs, facets, dbx, dby, dbz, info5, words64); }")
+
 (deftype BlasSlabBounds [
   empty       Bool
   min-x       Int
@@ -28,46 +41,11 @@
   (defn- u32-z [] (Uint32.from-long 0l))
   (defn- u32-f [] (Uint32.from-long 4294967295l))
 
-  ;; Recompute `s1-occ` and `s2-occ` hierarchy bits of `blas` directly from `dir[]`
-  (defn- rebuild-pyramid-occ! [blas]
-    (let [bd  @(PyramidBlas64.bdim blas)
-          s1d @(PyramidBlas64.s1-dim blas)
-          s2d @(PyramidBlas64.s2-dim blas)
-          z   (u32-z)]
-      (do
-        (cslab-zero! (cslab-arr-ptr (PyramidBlas64.s1-occ blas)) 0 (Array.length (PyramidBlas64.s1-occ blas)))
-        (cslab-zero! (cslab-arr-ptr (PyramidBlas64.s2-occ blas)) 0 (Array.length (PyramidBlas64.s2-occ blas)))
-        (for [bz 0 bd]
-          (for [by 0 bd]
-            (for [bx 0 bd]
-              (let [bi   (PyramidBlas64.brick-index blas bx by bz)
-                    slot @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
-                (when (not (Uint32.= slot z))
-                  (do
-                    (when (> s1d 0)
-                      (let [s1x (/ bx 4) s1y (/ by 4) s1z (/ bz 4)
-                            s1i (+ (* (+ (* s1z s1d) s1y) s1d) s1x)
-                            bit (cblas-child-bit bx by bz)
-                            lo  @(Array.unsafe-nth (PyramidBlas64.s1-occ blas) (* s1i 2))
-                            hi  @(Array.unsafe-nth (PyramidBlas64.s1-occ blas) (+ (* s1i 2) 1))]
-                        (do
-                          (Array.aset! (PyramidBlas64.s1-occ blas) (* s1i 2)       (cblas-set-lo lo bit))
-                          (Array.aset! (PyramidBlas64.s1-occ blas) (+ (* s1i 2) 1) (cblas-set-hi hi bit)))))
-                    (when (> s2d 0)
-                      (let [s2x (/ bx 16) s2y (/ by 16) s2z (/ bz 16)
-                            s2i (+ (* (+ (* s2z s2d) s2y) s2d) s2x)
-                            bit (cblas-child-bit (/ bx 4) (/ by 4) (/ bz 4))
-                            lo  @(Array.unsafe-nth (PyramidBlas64.s2-occ blas) (* s2i 2))
-                            hi  @(Array.unsafe-nth (PyramidBlas64.s2-occ blas) (+ (* s2i 2) 1))]
-                        (do
-                          (Array.aset! (PyramidBlas64.s2-occ blas) (* s2i 2)       (cblas-set-lo lo bit))
-                          (Array.aset! (PyramidBlas64.s2-occ blas) (+ (* s2i 2) 1) (cblas-set-hi hi bit))))))))))))))
-
   ;; Fast `O(N)` 64-bit `SWAR` `dilate64` + 6-face Union-Find island count (`0`, `1`, or `2+`)
   (defn count-pyramid-islands [blas solid-only?]
     (cbphys-islands-c
-      (cslab-arr-ptr (PyramidBlas64.dir blas))
-      (cslab-arr-ptr (PyramidBlas64.headers blas))
+      (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+      (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
       @(PyramidBlas64.bdim blas)
       (if solid-only? 1 0)
       0
@@ -97,13 +75,13 @@
               children []]
           (do
             (ignore (cbphys-islands-c
-                      (cslab-arr-ptr (PyramidBlas64.dir parent-blas))
-                      (cslab-arr-ptr (PyramidBlas64.headers parent-blas))
+                      (cinterop-u32-arr-ptr (PyramidBlas64.dir parent-blas))
+                      (cinterop-u32-arr-ptr (PyramidBlas64.headers parent-blas))
                       bd
                       (if solid-only? 1 0)
                       kept
-                      (cslab-arr-ptr &masks)
-                      (cblas-int-arr-ptr &vox-cnts)))
+                      (cinterop-u32-arr-ptr &masks)
+                      (cinterop-i32-arr-ptr &vox-cnts)))
             (for [r 1 kept]
               (Array.push-back! &children (PyramidBlas64.new ring-pool dm cw)))
 
@@ -180,7 +158,7 @@
                                   (Array.aset! (PyramidBlas64.headers parent-blas) (+ phb 5) (Uint32.bit-and pahi nshi))
                                   (ignore (PyramidBlas64.try-fold-or-free-brick! parent-blas ring-pool bx by bz)))))))))))))
 
-            (rebuild-pyramid-occ! parent-blas)
+            (PyramidBlas64.rebuild-occ! parent-blas)
             children)))))
 
   ;; Compute exact 5-tier `WorldPos128` center-of-mass of a parent or severed fragment
@@ -194,11 +172,11 @@
     (let [info (Array.replicate 9 &0)]
       (do
         (cbphys-axis-proj-c
-          (cslab-arr-ptr (PyramidBlas64.dir blas))
-          (cslab-arr-ptr (PyramidBlas64.headers blas))
+          (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+          (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
           @(PyramidBlas64.bdim blas)
           (if solid-only? 1 0)
-          (cblas-int-arr-ptr &info))
+          (cinterop-i32-arr-ptr &info))
         (BlasSlabBounds.init
           (= @(Array.unsafe-nth &info 0) 1)
           @(Array.unsafe-nth &info 1)
@@ -209,4 +187,103 @@
           @(Array.unsafe-nth &info 6)
           @(Array.unsafe-nth &info 7)
           @(Array.unsafe-nth &info 8)))))
+
+  ;; Integer-Brick Recentering (`0` bit-shifts, `0` unfolding, `0.000000` world-space voxel pop!):
+  ;; Shifts `blas`'s `dir[]` slots so its occupied bricks sit centered near `(bdim/2 - 1)^3`,
+  ;; writing tight `half-diag` into `out-hdiag[0]` and returning local `delta-gpos` (`gpos_new = gpos_old + rot * delta`).
+  (defn recenter-bricks! [blas vsize out-hdiag]
+    (let [sb (slab-bounds blas true)]
+      (if @(BlasSlabBounds.empty &sb)
+        (do
+          (Array.aset! out-hdiag 0 (* 4.0 vsize))
+          (Vector3.init 0.0 0.0 0.0))
+        (let [bd     @(PyramidBlas64.bdim blas)
+              tgt-c  (max 0 (- (/ bd 2) 1))
+              min-bx (/ @(BlasSlabBounds.min-x &sb) 4)
+              max-bx (/ @(BlasSlabBounds.max-x &sb) 4)
+              min-by (/ @(BlasSlabBounds.min-y &sb) 4)
+              max-by (/ @(BlasSlabBounds.max-y &sb) 4)
+              min-bz (/ @(BlasSlabBounds.min-z &sb) 4)
+              max-bz (/ @(BlasSlabBounds.max-z &sb) 4)
+              cbx    (/ (+ min-bx max-bx) 2)
+              cby    (/ (+ min-by max-by) 2)
+              cbz    (/ (+ min-bz max-bz) 2)
+              sh-bx  (Int.clamp (- 0 min-bx) (- (- bd 1) max-bx) (- tgt-c cbx))
+              sh-by  (Int.clamp (- 0 min-by) (- (- bd 1) max-by) (- tgt-c cby))
+              sh-bz  (Int.clamp (- 0 min-bz) (- (- bd 1) max-bz) (- tgt-c cbz))
+              wx     (* (Double.from-int (+ (- @(BlasSlabBounds.max-x &sb) @(BlasSlabBounds.min-x &sb)) 3)) vsize)
+              wy     (* (Double.from-int (+ (- @(BlasSlabBounds.max-y &sb) @(BlasSlabBounds.min-y &sb)) 3)) vsize)
+              wz     (* (Double.from-int (+ (- @(BlasSlabBounds.max-z &sb) @(BlasSlabBounds.min-z &sb)) 3)) vsize)
+              hdiag  (max (* 3.5 vsize) (* 0.55 (Double.sqrt (+ (* wx wx) (+ (* wy wy) (* wz wz))))))
+              z      (u32-z)]
+          (do
+            (Array.aset! out-hdiag 0 hdiag)
+            (when (or (/= sh-bx 0) (or (/= sh-by 0) (/= sh-bz 0)))
+              (let [old-dir @(PyramidBlas64.dir blas)]
+                (do
+                  (cslab-zero! (cinterop-u32-arr-ptr (PyramidBlas64.dir blas)) 0 (Array.length (PyramidBlas64.dir blas)))
+                  (for [bz 0 bd]
+                    (for [by 0 bd]
+                      (for [bx 0 bd]
+                        (let [bi   (PyramidBlas64.brick-index blas bx by bz)
+                              slot @(Array.unsafe-nth &old-dir bi)]
+                          (when (not (Uint32.= slot z))
+                            (let [nbi (PyramidBlas64.brick-index blas (+ bx sh-bx) (+ by sh-by) (+ bz sh-bz))]
+                              (Array.aset! (PyramidBlas64.dir blas) nbi slot)))))))
+                  (PyramidBlas64.rebuild-occ! blas))))
+            (Vector3.init (* (Double.from-int (* (- 0 sh-bx) 4)) vsize)
+                          (* (Double.from-int (* (- 0 sh-by) 4)) vsize)
+                          (* (Double.from-int (* (- 0 sh-bz) 4)) vsize)))))))
+
+  ;; Plan tight-fit `64^3` refinement from `BlasSlabBounds`: returns `true` and populates `out-plan5`
+  ;; (`[new_vs, bcx, bcy, bcz, half_diag]`) when the island shrinks enough to warrant `2x..8x` upsampling!
+  (defn plan-tight-refinement [sb par-dim par-vs single-carve? out-plan5]
+    (if @(BlasSlabBounds.empty sb)
+      false
+      (/= (cbphys-plan-refine-c
+            @(BlasSlabBounds.min-x sb) @(BlasSlabBounds.max-x sb)
+            @(BlasSlabBounds.min-y sb) @(BlasSlabBounds.max-y sb)
+            @(BlasSlabBounds.min-z sb) @(BlasSlabBounds.max-z sb)
+            par-dim par-vs (if single-carve? 1 0)
+            (cinterop-f64-arr-ptr out-plan5))
+          0)))
+
+  ;; Build a resampled `64^3` `PyramidBlas64` (for `2x..8x` tight-fit SDF upsampling OR `2x` rim box expansion!)
+  ;; preserving `FOLD_BIT` uniform interior bricks, smooth trilinear `sdf_q8` + `+1`-voxel halo, `temp_q7`, & `damage_q5`!
+  (defn resample-pyramid64! [src-blas ring-pool par-vs bcx bcy bcz new-vs cleave-facets?]
+    (let [dst     (PyramidBlas64.new ring-pool 64 1)
+          z       (u32-z)
+          info5   (Array.replicate 5 &z)
+          words64 (Array.replicate 64 &z)
+          sdir    (cinterop-u32-arr-ptr (PyramidBlas64.dir src-blas))
+          shdr    (cinterop-u32-arr-ptr (PyramidBlas64.headers src-blas))
+          pcells  (RingPool.raw-ptr ring-pool)
+          sdim    @(PyramidBlas64.dim src-blas)
+          sbdim   @(PyramidBlas64.bdim src-blas)
+          fac-i   (if cleave-facets? 1 0)]
+      (do
+        (for [bz 0 16]
+          (for [by 0 16]
+            (for [bx 0 16]
+              (let [mode (cbphys-eval-resample-brick-c
+                           sdir shdr pcells sdim sbdim
+                           par-vs bcx bcy bcz new-vs fac-i
+                           bx by bz
+                           (cinterop-u32-arr-ptr &info5)
+                           (cinterop-u32-arr-ptr &words64))]
+                (when (> mode 0)
+                  (if (= mode 2)
+                    (PyramidBlas64.set-folded-brick! &dst ring-pool bx by bz @(Array.unsafe-nth &info5 4))
+                    (let [pid (PyramidBlas64.ensure-unfolded-brick! &dst ring-pool bx by bz true)]
+                      (when (> pid 0)
+                        (let [hb (* pid 8)]
+                          (do
+                            (Array.aset! (PyramidBlas64.headers &dst) (+ hb 0) @(Array.unsafe-nth &info5 0))
+                            (Array.aset! (PyramidBlas64.headers &dst) (+ hb 1) @(Array.unsafe-nth &info5 1))
+                            (Array.aset! (PyramidBlas64.headers &dst) (+ hb 2) @(Array.unsafe-nth &info5 2))
+                            (Array.aset! (PyramidBlas64.headers &dst) (+ hb 3) @(Array.unsafe-nth &info5 3))
+                            (Array.aset! (PyramidBlas64.headers &dst) (+ hb 4) z)
+                            (Array.aset! (PyramidBlas64.headers &dst) (+ hb 5) z)
+                            (cblas-write-pool-slot64-c pcells pid (cinterop-u32-arr-ptr &words64))))))))))))
+        dst)))
 )

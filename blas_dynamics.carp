@@ -1,8 +1,10 @@
 ;; =============================================================================
 ;; carp-blas-physics / blas_dynamics.carp
-;; 6-DOF Rigid-Body State, Symplectic Lie-Poisson Rotator (True Dzhanibekov
-;; Intermediate-Axis Tumbling!), & Voxel-Manifold Sequential-Impulse Contact +
-;; Coulomb Friction Solver over `BlasMassProps` & `BlasContact`
+;; `BlasRigidBody` Voxel Adapter over `carp-physics-3d` (`Body`, `RigidBody`,
+;; `Integrator`, & `Solver`):
+;;   - Preserves 100% source compatibility for `BlasRigidBody` & `BlasDynamics`
+;;   - Delegates 6-DOF Lie-Poisson integration, 3x3 world inertia, and PGS
+;;     contact manifold resolution directly to `carp-physics-3d`!
 ;; =============================================================================
 
 (deftype BlasRigidBody [
@@ -16,9 +18,9 @@
   ang-mom     (Vector3 Double) ;; World-space angular momentum `L_world` (strictly conserved when torque = 0!)
   omega       (Vector3 Double) ;; World-space angular velocity `omega_world = R * I_inv_body * R^T * L_world`
   mass        Double
-  inv-mass    Double           ;; `0.0` if `static? == true`
+  inv-mass    Double           ;; `0.0` if `is-static == true`
   i-body      (Array Double)   ;; 3x3 body-frame CoM inertia tensor (9 doubles)
-  i-inv-body  (Array Double)   ;; 3x3 body-frame inverse inertia tensor (`0` if `static? == true`)
+  i-inv-body  (Array Double)   ;; 3x3 body-frame inverse inertia tensor (`0` if `is-static == true`)
   restitution Double           ;; `0.0 .. 1.0`
   friction    Double           ;; Coulomb friction `mu >= 0.0`
   is-static   Bool
@@ -26,41 +28,67 @@
 
 (defmodule BlasDynamics
   (defn mat3-mul-vec [m9 v]
-    (let [vx @(Vector3.x v)
-          vy @(Vector3.y v)
-          vz @(Vector3.z v)]
-      (Vector3.init
-        (+ (* @(Array.unsafe-nth m9 0) vx) (+ (* @(Array.unsafe-nth m9 1) vy) (* @(Array.unsafe-nth m9 2) vz)))
-        (+ (* @(Array.unsafe-nth m9 3) vx) (+ (* @(Array.unsafe-nth m9 4) vy) (* @(Array.unsafe-nth m9 5) vz)))
-        (+ (* @(Array.unsafe-nth m9 6) vx) (+ (* @(Array.unsafe-nth m9 7) vy) (* @(Array.unsafe-nth m9 8) vz))))))
+    (Body.mat3-mul-vec m9 v))
 
-  ;; Apply world-space inverse inertia `I_world^-1 * v = R * (I_body^-1 * (R^T * v))` without building a 3x3 matrix!
+  ;; Convert a `BlasRigidBody` into a `carp-physics-3d` `RigidBody` (sharing exact 3x3 `i-body`, `com-local`, & `ang-mom`!)
+  (defn to-rigidbody [body]
+    (if @(BlasRigidBody.is-static body)
+      (let [b (Body.static @(BlasRigidBody.restitution body) @(BlasRigidBody.friction body))]
+        (do
+          (Body.set-com-local! &b @(BlasRigidBody.com-local body))
+          (RigidBody.init
+            (Transform.init @(BlasRigidBody.com-pos body) @(BlasRigidBody.rot body) (Vector3.init 1.0 1.0 1.0))
+            b)))
+      (let [b (Body.new-tensor
+                @(BlasRigidBody.mass body)
+                (BlasRigidBody.com-local body)
+                (BlasRigidBody.i-body body)
+                (BlasRigidBody.i-inv-body body)
+                @(BlasRigidBody.restitution body)
+                @(BlasRigidBody.friction body)
+                1.0
+                1.0)]
+        (do
+          (Body.set-velocity! &b @(BlasRigidBody.vel body))
+          (Body.set-angular-velocity! &b @(BlasRigidBody.omega body))
+          (Body.set-ang-mom! &b @(BlasRigidBody.ang-mom body))
+          (RigidBody.init
+            (Transform.init @(BlasRigidBody.com-pos body) @(BlasRigidBody.rot body) (Vector3.init 1.0 1.0 1.0))
+            b)))))
+
+  ;; Sync dynamic pose & momenta from a `carp-physics-3d` `RigidBody` back into `BlasRigidBody`!
+  (defn sync-from-rigidbody! [body rb]
+    (when (not @(BlasRigidBody.is-static body))
+      (let [t (RigidBody.transform rb)
+            b (RigidBody.body rb)]
+        (do
+          (BlasRigidBody.set-com-pos! body @(Transform.position t))
+          (BlasRigidBody.set-rot! body @(Transform.rotation t))
+          (BlasRigidBody.set-vel! body @(Body.velocity b))
+          (BlasRigidBody.set-ang-mom! body @(Body.ang-mom b))
+          (BlasRigidBody.set-omega! body @(Body.angular-velocity b))))))
+
+  ;; Apply world-space inverse inertia `I_world^-1 * v = R * (I_body^-1 * (R^T * v))`
   (defn apply-world-inv-inertia [body v-world]
     (if @(BlasRigidBody.is-static body)
       (Vector3.init 0.0 0.0 0.0)
       (let [irot  (Quaternion.conjugate (BlasRigidBody.rot body))
             v-loc (Quaternion.rotate &irot v-world)
-            w-loc (mat3-mul-vec (BlasRigidBody.i-inv-body body) &v-loc)]
+            w-loc (Body.mat3-mul-vec (BlasRigidBody.i-inv-body body) &v-loc)]
         (Quaternion.rotate (BlasRigidBody.rot body) &w-loc))))
 
   ;; Apply world-space inertia `I_world * omega_world = R * (I_body * (R^T * omega_world))`
   (defn apply-world-inertia [rot i-body9 omega-world]
     (let [irot  (Quaternion.conjugate rot)
           w-loc (Quaternion.rotate &irot omega-world)
-          l-loc (mat3-mul-vec i-body9 &w-loc)]
+          l-loc (Body.mat3-mul-vec i-body9 &w-loc)]
       (Quaternion.rotate rot &l-loc)))
 
-  ;; Exact Lie-group exponential map `exp(0.5 * dt * omega_world) * q`
+  ;; Exact Lie-group exponential map `exp(0.5 * dt * omega_world) * q` (delegated to `carp-physics-3d`)
   (defn quat-step-world [q omega-world dt]
-    (let [wm (Vector3.mag omega-world)]
-      (if (< wm 0.000000000001)
-        @q
-        (let [ax (Vector3.mul omega-world (/ 1.0 wm))
-              dq (Quaternion.from-axis-angle ax (* wm dt))]
-          (Quaternion.mul &dq q)))))
+    (Body.quat-step-world q omega-world dt))
 
-  ;; Construct a `BlasRigidBody` directly from a `PyramidBlas64` (`solid-only? = false/true`)
-  ;; placed at BLAS geometric center `geom-pos` with initial `(vel, omega-world)`!
+  ;; Construct a `BlasRigidBody` directly from a `PyramidBlas64` placed at BLAS geometric center `geom-pos`!
   (defn body-from-pyramid [inst-id blas-id blas solid-only? geom-pos rot vel omega-world
                            voxel-size density restitution friction is-static]
     (let [props (BlasInertia.from-pyramid blas solid-only? voxel-size density)
@@ -70,7 +98,7 @@
           m     (if (> @(BlasMassProps.mass &props) 0.000001) @(BlasMassProps.mass &props) 1.0)
           invm  (if is-static 0.0 (/ 1.0 m))
           ib    @(BlasMassProps.i-com &props)
-          iinv  (if is-static (Array.replicate 9 &0.0) @(BlasMassProps.i-inv &props))
+          iinv  (if is-static (Body.diag-mat3 0.0) @(BlasMassProps.i-inv &props))
           lwld  (if is-static
                   (Vector3.init 0.0 0.0 0.0)
                   (apply-world-inertia &qn &ib omega-world))
@@ -86,7 +114,6 @@
         is-static)))
 
   ;; Return the exact BLAS `[0..dim]^3` geometric center in pocket/world space (`com_pos - rot * com_local`)
-  ;; ready to pass straight into `TlasIndex.update-pose!` or `TmblasWorld.move-host-instance!`!
   (defn geometric-center [body]
     (let [off (Quaternion.rotate (BlasRigidBody.rot body) (BlasRigidBody.com-local body))]
       (Vector3.sub (BlasRigidBody.com-pos body) &off)))
@@ -106,181 +133,77 @@
         (BlasRigidBody.set-mass! body m)
         (BlasRigidBody.set-inv-mass! body (if stat? 0.0 (/ 1.0 m)))
         (BlasRigidBody.set-i-body! body @(BlasMassProps.i-com &props))
-        (BlasRigidBody.set-i-inv-body! body (if stat? (Array.replicate 9 &0.0) @(BlasMassProps.i-inv &props)))
+        (BlasRigidBody.set-i-inv-body! body (if stat? (Body.diag-mat3 0.0) @(BlasMassProps.i-inv &props)))
         (when (not stat?)
           (let [lw (apply-world-inertia (BlasRigidBody.rot body) (BlasRigidBody.i-body body) (BlasRigidBody.omega body))]
             (BlasRigidBody.set-ang-mom! body lw))))))
 
-  ;; Symplectic Midpoint Lie-Poisson 6-DOF Step!
-  ;; Strictly conserves `|L_world|` under zero torque and reproduces exact 180-deg Dzhanibekov flips!
+  ;; Multi-material `dens-lut-f32` (`256` floats) `BlasRigidBody` constructor & live inertia refresher!
+  (defn body-from-pyramid-lut [inst-id blas-id blas pool solid-only? geom-pos rot vel omega-world
+                               voxel-size dens-lut-f32 fallback-dens restitution friction is-static]
+    (let [props (BlasInertia.from-pyramid-lut blas pool solid-only? voxel-size dens-lut-f32 fallback-dens)
+          qn    (Quaternion.normalize rot)
+          cloc  @(BlasMassProps.com &props)
+          cwld  (Vector3.add geom-pos &(Quaternion.rotate &qn &cloc))
+          m     (if (> @(BlasMassProps.mass &props) 0.000001) @(BlasMassProps.mass &props) 1.0)
+          invm  (if is-static 0.0 (/ 1.0 m))
+          ib    @(BlasMassProps.i-com &props)
+          iinv  (if is-static (Body.diag-mat3 0.0) @(BlasMassProps.i-inv &props))
+          lwld  (if is-static
+                  (Vector3.init 0.0 0.0 0.0)
+                  (apply-world-inertia &qn &ib omega-world))
+          wwld  (if is-static (Vector3.init 0.0 0.0 0.0) @omega-world)]
+      (BlasRigidBody.init
+        inst-id blas-id voxel-size
+        cwld cloc
+        (if is-static (Vector3.init 0.0 0.0 0.0) @vel)
+        qn lwld wwld
+        m invm ib iinv
+        (Double.clamp 0.0 1.0 restitution)
+        (if (> friction 0.0) friction 0.0)
+        is-static)))
+
+  (defn refresh-inertia-from-pyramid-lut! [body blas pool solid-only? dens-lut-f32 fallback-dens]
+    (let [gpos  (geometric-center body)
+          vs    @(BlasRigidBody.voxel-size body)
+          props (BlasInertia.from-pyramid-lut blas pool solid-only? vs dens-lut-f32 fallback-dens)
+          cloc  @(BlasMassProps.com &props)
+          cwld  (Vector3.add &gpos &(Quaternion.rotate (BlasRigidBody.rot body) &cloc))
+          m     (if (> @(BlasMassProps.mass &props) 0.000001) @(BlasMassProps.mass &props) 1.0)
+          stat? @(BlasRigidBody.is-static body)]
+      (do
+        (BlasRigidBody.set-com-local! body cloc)
+        (BlasRigidBody.set-com-pos! body cwld)
+        (BlasRigidBody.set-mass! body m)
+        (BlasRigidBody.set-inv-mass! body (if stat? 0.0 (/ 1.0 m)))
+        (BlasRigidBody.set-i-body! body @(BlasMassProps.i-com &props))
+        (BlasRigidBody.set-i-inv-body! body (if stat? (Body.diag-mat3 0.0) @(BlasMassProps.i-inv &props)))
+        (when (not stat?)
+          (let [lw (apply-world-inertia (BlasRigidBody.rot body) (BlasRigidBody.i-body body) (BlasRigidBody.omega body))]
+            (BlasRigidBody.set-ang-mom! body lw))))))
+
+  ;; Symplectic Midpoint Lie-Poisson 6-DOF Step — delegated directly to `carp-physics-3d`'s `Integrator`!
   (defn step-body! [body ext-accel ext-torque dt]
-    (when (not @(BlasRigidBody.is-static body))
-      (let [v1    (Vector3.add (BlasRigidBody.vel body) &(Vector3.mul ext-accel dt))
-            p1    (Vector3.add (BlasRigidBody.com-pos body) &(Vector3.mul &v1 dt))
-            l1    (Vector3.add (BlasRigidBody.ang-mom body) &(Vector3.mul ext-torque dt))
-            q0    (BlasRigidBody.rot body)
-            iinv  (BlasRigidBody.i-inv-body body)
-            ;; Midpoint Lie-Poisson stage 1
-            lb0   (Quaternion.rotate &(Quaternion.conjugate q0) &l1)
-            wb0   (mat3-mul-vec iinv &lb0)
-            ww0   (Quaternion.rotate q0 &wb0)
-            qmid  (quat-step-world q0 &ww0 (* 0.5 dt))
-            ;; Midpoint Lie-Poisson stage 2
-            lbm   (Quaternion.rotate &(Quaternion.conjugate &qmid) &l1)
-            wbm   (mat3-mul-vec iinv &lbm)
-            wwm   (Quaternion.rotate &qmid &wbm)
-            q1    (quat-step-world q0 &wwm dt)
-            ;; Exact post-step world angular velocity `omega = R_1 * I_inv * R_1^T * L_1`
-            lb1   (Quaternion.rotate &(Quaternion.conjugate &q1) &l1)
-            wb1   (mat3-mul-vec iinv &lb1)
-            ww1   (Quaternion.rotate &q1 &wb1)]
+    (when (and (not @(BlasRigidBody.is-static body)) (> dt 0.0))
+      (let [rb    (to-rigidbody body)
+            f-ext (Vector3.mul ext-accel @(BlasRigidBody.mass body))]
         (do
-          (BlasRigidBody.set-vel! body v1)
-          (BlasRigidBody.set-com-pos! body p1)
-          (BlasRigidBody.set-ang-mom! body l1)
-          (BlasRigidBody.set-rot! body q1)
-          (BlasRigidBody.set-omega! body ww1)))))
+          (RigidBody.apply-force! &rb &f-ext)
+          (RigidBody.apply-torque! &rb ext-torque)
+          (RigidBody.step-custom! &rb dt dt)
+          (sync-from-rigidbody! body &rb)))))
 
-  ;; Resolve a voxel contact manifold (`contacts` from `BlasNarrowphase`, `normal` pointing `B -> A`)
-  ;; between `body-a` and `body-b` using a 4-iteration Accumulated-Impulse Projected Gauss-Seidel (PGS)
-  ;; 6-DOF solver (Erin Catto Box2D/Rapier style: pre-impact restitution target + `j_acc >= 0` clamping +
-  ;; Coulomb friction cone `|j_t| <= mu * j_n` + Baumgarte positional depenetration)!
+  ;; Pairwise 4-iteration Accumulated-Impulse PGS Voxel Contact Solver — delegated directly to `carp-physics-3d`'s `Solver`!
   (defn resolve-contacts! [body-a body-b contacts slop baumgarte]
-    (let [nc    (Array.length contacts)
-          invmA @(BlasRigidBody.inv-mass body-a)
-          invmB @(BlasRigidBody.inv-mass body-b)
-          inv-s (+ invmA invmB)]
-      (if (or (= nc 0) (<= inv-s 0.0))
+    (let [nc (Array.length contacts)]
+      (if (= nc 0)
         0.0
-        (let [rest     (max @(BlasRigidBody.restitution body-a) @(BlasRigidBody.restitution body-b))
-              fric     (Double.sqrt (* @(BlasRigidBody.friction body-a) @(BlasRigidBody.friction body-b)))
-              v-target (Array.replicate nc &0.0)
-              k-norm   (Array.replicate nc &1.0)
-              j-acc    (Array.replicate nc &0.0)
-              max-d    0.0
-              avg-n    (Vector3.init 0.0 0.0 0.0)]
+        (let [rb-a   (to-rigidbody body-a)
+              rb-b   (to-rigidbody body-b)
+              p-cts  (BlasNarrowphase.to-physics-contacts contacts)
+              j-tot  (Solver.solve-contacts-pgs! &rb-a &rb-b &p-cts slop baumgarte true)]
           (do
-            ;; Pre-step: record pre-impact restitution bounce targets & effective normal masses
-            (for [i 0 nc]
-              (let [c    (Array.unsafe-nth contacts i)
-                    pt   (BlasContact.point c)
-                    nrm  (Vector3.normalize (BlasContact.normal c))
-                    dep  @(BlasContact.depth c)
-                    rA   (Vector3.sub pt (BlasRigidBody.com-pos body-a))
-                    rB   (Vector3.sub pt (BlasRigidBody.com-pos body-b))
-                    vA   (Vector3.add (BlasRigidBody.vel body-a) &(Vector3.cross (BlasRigidBody.omega body-a) &rA))
-                    vB   (Vector3.add (BlasRigidBody.vel body-b) &(Vector3.cross (BlasRigidBody.omega body-b) &rB))
-                    vn0  (Vector3.dot &(Vector3.sub &vA &vB) &nrm)
-                    rnA  (Vector3.cross &rA &nrm)
-                    rnB  (Vector3.cross &rB &nrm)
-                    irnA (apply-world-inv-inertia body-a &rnA)
-                    irnB (apply-world-inv-inertia body-b &rnB)
-                    keff (+ inv-s (Vector3.dot &nrm &(Vector3.add &(Vector3.cross &irnA &rA)
-                                                                  &(Vector3.cross &irnB &rB))))]
-                (do
-                  (set! avg-n (Vector3.add &avg-n &nrm))
-                  (when (> dep max-d) (set! max-d dep))
-                  (Array.aset! &k-norm i (max 0.000000001 keff))
-                  (Array.aset! &v-target i (if (< vn0 -0.35) (* (- 0.0 rest) vn0) 0.0)))))
-
-            ;; 4 PGS Normal-Impulse Iterations with Accumulated Clamping (`j_acc[i] >= 0`)
-            (for [it 0 4]
-              (for [i 0 nc]
-                (let [c     (Array.unsafe-nth contacts i)
-                      pt    (BlasContact.point c)
-                      nrm   (Vector3.normalize (BlasContact.normal c))
-                      rA    (Vector3.sub pt (BlasRigidBody.com-pos body-a))
-                      rB    (Vector3.sub pt (BlasRigidBody.com-pos body-b))
-                      vA    (Vector3.add (BlasRigidBody.vel body-a) &(Vector3.cross (BlasRigidBody.omega body-a) &rA))
-                      vB    (Vector3.add (BlasRigidBody.vel body-b) &(Vector3.cross (BlasRigidBody.omega body-b) &rB))
-                      vn    (Vector3.dot &(Vector3.sub &vA &vB) &nrm)
-                      dj-u  (/ (- @(Array.unsafe-nth &v-target i) vn) @(Array.unsafe-nth &k-norm i))
-                      j-old @(Array.unsafe-nth &j-acc i)
-                      j-new (max 0.0 (+ j-old dj-u))
-                      dj    (- j-new j-old)]
-                  (when (> (Double.abs dj) 0.000000000001)
-                    (let [imp-n (Vector3.mul &nrm dj)]
-                      (do
-                        (Array.aset! &j-acc i j-new)
-                        (when (not @(BlasRigidBody.is-static body-a))
-                          (do
-                            (BlasRigidBody.set-vel! body-a
-                              (Vector3.add (BlasRigidBody.vel body-a) &(Vector3.mul &imp-n invmA)))
-                            (BlasRigidBody.set-ang-mom! body-a
-                              (Vector3.add (BlasRigidBody.ang-mom body-a) &(Vector3.cross &rA &imp-n)))
-                            (BlasRigidBody.set-omega! body-a
-                              (apply-world-inv-inertia body-a (BlasRigidBody.ang-mom body-a)))))
-                        (when (not @(BlasRigidBody.is-static body-b))
-                          (do
-                            (BlasRigidBody.set-vel! body-b
-                              (Vector3.sub (BlasRigidBody.vel body-b) &(Vector3.mul &imp-n invmB)))
-                            (BlasRigidBody.set-ang-mom! body-b
-                              (Vector3.sub (BlasRigidBody.ang-mom body-b) &(Vector3.cross &rB &imp-n)))
-                            (BlasRigidBody.set-omega! body-b
-                              (apply-world-inv-inertia body-b (BlasRigidBody.ang-mom body-b)))))))))))
-
-            ;; Coulomb Tangent Friction Pass (`|j_t| <= mu * j_acc[i]`) -> induces realistic grazing spin!
-            (when (> fric 0.0001)
-              (for [i 0 nc]
-                (let [jn @(Array.unsafe-nth &j-acc i)]
-                  (when (> jn 0.000000001)
-                    (let [c    (Array.unsafe-nth contacts i)
-                          pt   (BlasContact.point c)
-                          nrm  (Vector3.normalize (BlasContact.normal c))
-                          rA   (Vector3.sub pt (BlasRigidBody.com-pos body-a))
-                          rB   (Vector3.sub pt (BlasRigidBody.com-pos body-b))
-                          vA2  (Vector3.add (BlasRigidBody.vel body-a) &(Vector3.cross (BlasRigidBody.omega body-a) &rA))
-                          vB2  (Vector3.add (BlasRigidBody.vel body-b) &(Vector3.cross (BlasRigidBody.omega body-b) &rB))
-                          vr2  (Vector3.sub &vA2 &vB2)
-                          vt   (Vector3.sub &vr2 &(Vector3.mul &nrm (Vector3.dot &vr2 &nrm)))
-                          vtm  (Vector3.mag &vt)]
-                      (when (> vtm 0.000001)
-                        (let [tdir  (Vector3.mul &vt (/ 1.0 vtm))
-                              rtA   (Vector3.cross &rA &tdir)
-                              rtB   (Vector3.cross &rB &tdir)
-                              irtA  (apply-world-inv-inertia body-a &rtA)
-                              irtB  (apply-world-inv-inertia body-b &rtB)
-                              kt    (+ inv-s (Vector3.dot &tdir &(Vector3.add &(Vector3.cross &irtA &rA)
-                                                                              &(Vector3.cross &irtB &rB))))
-                              jt-u  (/ (- 0.0 vtm) (max 0.000000001 kt))
-                              max-f (* fric jn)
-                              jt    (Double.clamp (- 0.0 max-f) max-f jt-u)
-                              imp-t (Vector3.mul &tdir jt)]
-                          (do
-                            (when (not @(BlasRigidBody.is-static body-a))
-                              (do
-                                (BlasRigidBody.set-vel! body-a
-                                  (Vector3.add (BlasRigidBody.vel body-a) &(Vector3.mul &imp-t invmA)))
-                                (BlasRigidBody.set-ang-mom! body-a
-                                  (Vector3.add (BlasRigidBody.ang-mom body-a) &(Vector3.cross &rA &imp-t)))
-                                (BlasRigidBody.set-omega! body-a
-                                  (apply-world-inv-inertia body-a (BlasRigidBody.ang-mom body-a)))))
-                            (when (not @(BlasRigidBody.is-static body-b))
-                              (do
-                                (BlasRigidBody.set-vel! body-b
-                                  (Vector3.sub (BlasRigidBody.vel body-b) &(Vector3.mul &imp-t invmB)))
-                                (BlasRigidBody.set-ang-mom! body-b
-                                  (Vector3.sub (BlasRigidBody.ang-mom body-b) &(Vector3.cross &rB &imp-t)))
-                                (BlasRigidBody.set-omega! body-b
-                                  (apply-world-inv-inertia body-b (BlasRigidBody.ang-mom body-b)))))))))))))
-
-            ;; Smooth Positional Depenetration along manifold average normal
-            (let [pen-excess (- max-d slop)
-                  nm         (Vector3.mag &avg-n)]
-              (when (and (> pen-excess 0.0) (> nm 0.000001))
-                (let [n-corr (Vector3.mul &avg-n (/ 1.0 nm))
-                      corr   (/ (* baumgarte pen-excess) inv-s)]
-                  (do
-                    (when (not @(BlasRigidBody.is-static body-a))
-                      (BlasRigidBody.set-com-pos! body-a
-                        (Vector3.add (BlasRigidBody.com-pos body-a) &(Vector3.mul &n-corr (* corr invmA)))))
-                    (when (not @(BlasRigidBody.is-static body-b))
-                      (BlasRigidBody.set-com-pos! body-b
-                        (Vector3.sub (BlasRigidBody.com-pos body-b) &(Vector3.mul &n-corr (* corr invmB)))))))))
-
-            (let [j-tot 0.0]
-              (do
-                (for [i 0 nc]
-                  (set! j-tot (+ j-tot @(Array.unsafe-nth &j-acc i))))
-                j-tot)))))))
+            (sync-from-rigidbody! body-a &rb-a)
+            (sync-from-rigidbody! body-b &rb-b)
+            j-tot)))))
 )

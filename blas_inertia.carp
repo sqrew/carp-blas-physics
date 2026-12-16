@@ -4,7 +4,11 @@
 ;; Mass, and Exact Parallel-Axis `3x3` Inertia Tensor (`TreeBlas64` & `PyramidBlas64`)
 ;; =============================================================================
 
-(load-once "../carp-fvm/carp-fvm.carp")
+(load-once "../carp-math/transform.carp")
+(load-once "../carp-blas/carp-blas.carp")
+(load-once "../carp-coords/carp-coords.carp")
+(load-once "../carp-tlas/carp-tlas.carp")
+(load-once "../carp-physics-3d/physics.carp")
 (relative-include "blas_phys_bits.h")
 
 (use Double)
@@ -14,6 +18,10 @@
 (deftemplate cbphys-pyr-props-c (Fn [(Ptr Uint32) (Ptr Uint32) Int Int Double Double (Ptr Double)] Long)
   "long $NAME(uint32_t* dir, uint32_t* hdr, int bdim, int solid_only, double vs, double dens, double* out_d)"
   "$DECL { return (long)cbphys_pyramid_mass_props(dir, hdr, bdim, solid_only, vs, dens, out_d); }")
+
+(deftemplate cbphys-pyr-props-lut-c (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int Int Double (Ptr Float) Double (Ptr Double)] Long)
+  "long $NAME(uint32_t* dir, uint32_t* hdr, uint32_t* pool, int bdim, int solid_only, double vs, float* dlut, double fb, double* out_d)"
+  "$DECL { return (long)cbphys_pyramid_mass_props_lut(dir, hdr, pool, bdim, solid_only, vs, dlut, fb, out_d); }")
 
 (deftemplate cbphys-tree-props-c (Fn [(Ptr Uint32) Uint32 Uint32 Uint32 Int Double Double (Ptr Double)] Long)
   "long $NAME(uint32_t* nw, uint32_t rlo, uint32_t rhi, uint32_t rptr, int dep, double vs, double dens, double* out_d)"
@@ -64,13 +72,31 @@
           vs    (if (> voxel-size 0.000000001) voxel-size 0.01)
           dens  (if (> density 0.000001) density 1000.0)
           n     (cbphys-pyr-props-c
-                  (cslab-arr-ptr (PyramidBlas64.dir blas))
-                  (cslab-arr-ptr (PyramidBlas64.headers blas))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
                   @(PyramidBlas64.bdim blas)
                   (if solid-only? 1 0)
                   vs
                   dens
-                  (cblas-dbl-arr-ptr &out-d))]
+                  (cinterop-f64-arr-ptr &out-d))]
+      (unpack-props n &out-d)))
+
+  ;; Multi-material `256`-entry `dens-lut-f32` (`kg/m^3` per `mat_id`) mass, shifted CoM, & `3x3` inertia tensor!
+  ;; `FOLD_BIT` uniform interior bricks read `mat_id = slot & 0xFF` in `O(1)` (`0` `RingPool` memory fetches!).
+  (defn from-pyramid-lut [blas pool solid-only? voxel-size dens-lut-f32 fallback-dens]
+    (let [out-d (Array.replicate 22 &0.0)
+          vs    (if (> voxel-size 0.000000001) voxel-size 0.01)
+          fb    (if (> fallback-dens 0.000001) fallback-dens 1000.0)
+          n     (cbphys-pyr-props-lut-c
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                  (RingPool.raw-ptr pool)
+                  @(PyramidBlas64.bdim blas)
+                  (if solid-only? 1 0)
+                  vs
+                  (cinterop-f32-arr-ptr dens-lut-f32)
+                  fb
+                  (cinterop-f64-arr-ptr &out-d))]
       (unpack-props n &out-d)))
 
   ;; Compute exact mass, local CoM, `I_com`, and `I_inv` for an arbitrary-depth `TreeBlas64` (`4^3..16384^3`!)
@@ -86,6 +112,6 @@
                   @(TreeBlas64.depth tree)
                   vs
                   dens
-                  (cblas-dbl-arr-ptr &out-d))]
+                  (cinterop-f64-arr-ptr &out-d))]
       (unpack-props n &out-d)))
 )

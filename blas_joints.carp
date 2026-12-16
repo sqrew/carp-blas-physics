@@ -1,0 +1,338 @@
+;; =============================================================================
+;; carp-blas-physics / blas_joints.carp
+;; `BlasJoint` & `BlasAVBD` Voxel Constraint Bridge over `carp-physics-3d`
+;; (`PhysicsJoints` 3x3 Delassus + `AVBD` 10,000:1 Mass-Ratio Coupled Solver!)
+;;
+;; Anchors (`anchor-a`, `anchor-b`) live in BLAS geometric-center local coordinates
+;; (`p_world = geometric_center(body) + rot * anchor_local`) so live voxel carving,
+;; multi-material CoM shifts (e.g. Gold counterweights!), or spalling NEVER drift
+;; a physical weld/axle bolt off its voxel!
+;; =============================================================================
+
+(def BLAS_JOINT_WELD   0)
+(def BLAS_JOINT_BALL   1)
+(def BLAS_JOINT_HINGE  2)
+(def BLAS_JOINT_SLIDER 3)
+
+(deftype BlasJoint [
+  kind            Int              ;; `0=Weld, 1=Ball, 2=Hinge, 3=Slider`
+  active          Bool
+  broken          Bool
+  anchor-a        (Vector3 Double) ;; Body A local offset from `geometric-center`
+  anchor-b        (Vector3 Double) ;; Body B local offset from `geometric-center`
+  axis-a          (Vector3 Double) ;; Body A local unit axis (`Hinge` axle / `Slider` rail)
+  axis-b          (Vector3 Double) ;; Body B local unit axis (`Hinge` axle)
+  rel-rot         Quaternion       ;; Reference `conj(rot_A) * rot_B` for `Weld` & `Slider`
+  min-limit       Double           ;; `Slider` min axial travel (`meters`)
+  max-limit       Double           ;; `Slider` max axial travel
+  motor-vel       Double           ;; Target `Hinge` `rad/s` or `Slider` `m/s`
+  max-motor-force Double           ;; Max `Hinge` motor torque (`N*m`) or `Slider` force (`N`); `0.0` = free/unpowered
+  break-force     Double           ;; Max linear force (`N`) before joint snaps; `<= 0.0` = unbreakable
+  break-torque    Double           ;; Max torque (`N*m`) before joint snaps; `<= 0.0` = unbreakable
+  last-force      Double           ;; Telemetry: last solved constraint force (`N`)
+  last-torque     Double           ;; Telemetry: last solved constraint torque (`N*m`)
+])
+
+(defmodule BlasJoints
+  (defn to-physics-joint [j]
+    (PhysicsJoint.init
+      @(BlasJoint.kind j)
+      @(BlasJoint.active j)
+      @(BlasJoint.broken j)
+      @(BlasJoint.anchor-a j)
+      @(BlasJoint.anchor-b j)
+      @(BlasJoint.axis-a j)
+      @(BlasJoint.axis-b j)
+      @(BlasJoint.rel-rot j)
+      @(BlasJoint.min-limit j)
+      @(BlasJoint.max-limit j)
+      @(BlasJoint.motor-vel j)
+      @(BlasJoint.max-motor-force j)
+      @(BlasJoint.break-force j)
+      @(BlasJoint.break-torque j)
+      @(BlasJoint.last-force j)
+      @(BlasJoint.last-torque j)))
+
+  (defn sync-from-physics-joint! [j pj]
+    (do
+      (BlasJoint.set-active! j @(PhysicsJoint.active pj))
+      (BlasJoint.set-broken! j @(PhysicsJoint.broken pj))
+      (BlasJoint.set-last-force! j @(PhysicsJoint.last-force pj))
+      (BlasJoint.set-last-torque! j @(PhysicsJoint.last-torque pj))))
+
+  ;; Convert a `BlasJoint` between `idx-a` and `idx-b` into a `carp-physics-3d` `AVBDConstraint`!
+  (defn to-avbd-constraint [j idx-a idx-b stiffness]
+    (let [jk    @(BlasJoint.kind j)
+          ak    (if (= jk BLAS_JOINT_WELD)   AVBD_WELD
+                (if (= jk BLAS_JOINT_HINGE)  AVBD_HINGE
+                (if (= jk BLAS_JOINT_SLIDER) AVBD_SLIDER
+                    AVBD_BALL_SOCKET)))
+          k0    (max 100.0 stiffness)
+          kmax  (* k0 2000.0)
+          up3   (Vector3.init 0.0 1.0 0.0)
+          c     (AVBDConstraint.init
+                  ak idx-a idx-b
+                  @(BlasJoint.anchor-a j) @(BlasJoint.anchor-b j)
+                  up3 0.0 0.0 0.0 0.0
+                  k0 kmax 0.0 0.0 0.0 0.0
+                  (Vector3.init 0.0 0.0 0.0) (Vector3.init 0.0 0.0 0.0)
+                  @(BlasJoint.axis-a j) @(BlasJoint.axis-b j)
+                  @(BlasJoint.rel-rot j)
+                  @(BlasJoint.min-limit j) @(BlasJoint.max-limit j)
+                  @(BlasJoint.motor-vel j) @(BlasJoint.max-motor-force j)
+                  @(BlasJoint.break-force j) @(BlasJoint.break-torque j)
+                  0.0 0.0 0.0
+                  (or @(BlasJoint.broken j) (not @(BlasJoint.active j)))
+                  0.0 0.0)]
+      c))
+
+  ;; Create a `BlasJoint` between `body-a` and `body-b` from world pivot `world-pt` & axis `world-axis`
+  ;; (delegated directly to `carp-physics-3d`'s `PhysicsJoints.create-at-world`!)
+  (defn create-at-world [kind body-a body-b world-pt world-axis min-lim max-lim break-force break-torque]
+    (let [rb-a (BlasDynamics.to-rigidbody body-a)
+          rb-b (BlasDynamics.to-rigidbody body-b)
+          pj   (PhysicsJoints.create-at-world kind &rb-a &rb-b world-pt world-axis min-lim max-lim break-force break-torque)]
+      (BlasJoint.init
+        @(PhysicsJoint.kind &pj)
+        @(PhysicsJoint.active &pj)
+        @(PhysicsJoint.broken &pj)
+        @(PhysicsJoint.anchor-a &pj)
+        @(PhysicsJoint.anchor-b &pj)
+        @(PhysicsJoint.axis-a &pj)
+        @(PhysicsJoint.axis-b &pj)
+        @(PhysicsJoint.rel-rot &pj)
+        @(PhysicsJoint.min-limit &pj)
+        @(PhysicsJoint.max-limit &pj)
+        @(PhysicsJoint.motor-vel &pj)
+        @(PhysicsJoint.max-motor-force &pj)
+        @(PhysicsJoint.break-force &pj)
+        @(PhysicsJoint.break-torque &pj)
+        @(PhysicsJoint.last-force &pj)
+        @(PhysicsJoint.last-torque &pj))))
+
+  (defn set-motor! [j target-vel max-force-or-torque]
+    (do
+      (BlasJoint.set-motor-vel! j target-vel)
+      (BlasJoint.set-max-motor-force! j (max 0.0 max-force-or-torque))))
+
+  ;; Solve `n-iters` 3x3 Delassus sweeps on `j` via `carp-physics-3d`'s `PhysicsJoints.solve-pair!`
+  (defn solve-pair! [j body-a body-b dt n-iters check-break?]
+    (if (or (not @(BlasJoint.active j))
+            (or (<= dt 0.0)
+                (and @(BlasRigidBody.is-static body-a) @(BlasRigidBody.is-static body-b))))
+      false
+      (let [rb-a (BlasDynamics.to-rigidbody body-a)
+            rb-b (BlasDynamics.to-rigidbody body-b)
+            pj   (to-physics-joint j)
+            ok   (PhysicsJoints.solve-pair! &pj &rb-a &rb-b dt n-iters check-break?)]
+        (do
+          (BlasDynamics.sync-from-rigidbody! body-a &rb-a)
+          (BlasDynamics.sync-from-rigidbody! body-b &rb-b)
+          (sync-from-physics-joint! j &pj)
+          ok))))
+
+  ;; Synthesize an immovable pocket/world-frame `BlasRigidBody` (`geometric-center = (0,0,0)`, `rot = Identity`)
+  ;; for world-pinned joints (`inst-a < 0` or `inst-b < 0`)!
+  (defn frame-body []
+    (let [z3 (Vector3.init 0.0 0.0 0.0)
+          q0 (Quaternion.identity)
+          z9 [0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0]]
+      (BlasRigidBody.init
+        -1 -1 1.0
+        (Vector3.copy &z3) (Vector3.copy &z3) (Vector3.copy &z3)
+        q0
+        (Vector3.copy &z3) z3
+        0.0 0.0
+        (Array.copy &z9) z9
+        0.5 0.5 true)))
+
+  ;; Pole-safe `Quaternion` rotating `+Y` `(0, 1, 0)` onto `target-up`
+  (defn align-up-to-dir [target-up]
+    (let [tup  (Vector3.normalize target-up)
+          y0   (Vector3.init 0.0 1.0 0.0)
+          cr   (Vector3.cross &y0 &tup)
+          cm   (Vector3.mag &cr)
+          dt-u (Double.clamp -1.0 1.0 (Vector3.dot &y0 &tup))]
+      (if (> cm 0.0001)
+        (Quaternion.from-axis-angle (Vector3.mul &cr (/ 1.0 cm)) (Double.acos dt-u))
+        (if (< dt-u 0.0)
+          (Quaternion.from-axis-angle (Vector3.init 1.0 0.0 0.0) 3.141592653589793)
+          (Quaternion.identity)))))
+
+  ;; Map a BLAS geometric-center local offset `anchor-local` into `[0..dim-1]^3` voxel coordinates
+  (defn anchor-local->voxel3 [blas vs anchor-local]
+    (let [dm   @(PyramidBlas64.dim blas)
+          half (* 0.5 (Double.from-int dm))
+          invs (/ 1.0 (max (Double.pow 10.0 -290.0) vs))
+          vx   (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (+ half (* @(Vector3.x anchor-local) invs)))))
+          vy   (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (+ half (* @(Vector3.y anchor-local) invs)))))
+          vz   (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (+ half (* @(Vector3.z anchor-local) invs)))))]
+      (Vector3.init vx vy vz)))
+
+  ;; Snap a surface/halo voxel `vox3` onto the closest `d <= 0` solid voxel within `+-2` cells
+  (defn snap-to-nearest-solid-voxel3 [blas ring-pool vox3]
+    (let [dm @(PyramidBlas64.dim blas)
+          cx (Int.clamp 0 (- dm 1) @(Vector3.x vox3))
+          cy (Int.clamp 0 (- dm 1) @(Vector3.y vox3))
+          cz (Int.clamp 0 (- dm 1) @(Vector3.z vox3))]
+      (if (BlasVoxel.inside-sdf? (PyramidBlas64.get-u32 blas ring-pool cx cy cz))
+        (Vector3.init cx cy cz)
+        (let [best-d2 999
+              bx      cx
+              by      cy
+              bz      cz]
+          (do
+            (for [dz -2 3]
+              (for [dy -2 3]
+                (for [dx -2 3]
+                  (let [nx (+ cx dx) ny (+ cy dy) nz (+ cz dz)
+                        d2 (+ (* dx dx) (+ (* dy dy) (* dz dz)))]
+                    (when (and (< d2 best-d2)
+                               (and (>= nx 0) (and (< nx dm)
+                                    (and (>= ny 0) (and (< ny dm)
+                                         (and (>= nz 0) (< nz dm)))))))
+                      (when (BlasVoxel.inside-sdf? (PyramidBlas64.get-u32 blas ring-pool nx ny nz))
+                        (do
+                          (set! best-d2 d2)
+                          (set! bx nx)
+                          (set! by ny)
+                          (set! bz nz))))))))
+            (Vector3.init bx by bz))))))
+
+  ;; Verify that `blas` still has at least 1 solid (`d <= 0`) voxel within `+-1` of `vox3` (`vox3.x < 0` = untracked/frame pin)
+  (defn anchor-voxel-intact? [blas ring-pool vox3]
+    (if (< @(Vector3.x vox3) 0)
+      true
+      (let [dm  @(PyramidBlas64.dim blas)
+            cx  @(Vector3.x vox3)
+            cy  @(Vector3.y vox3)
+            cz  @(Vector3.z vox3)
+            ok? false]
+        (do
+          (for [dz -1 2]
+            (for [dy -1 2]
+              (for [dx -1 2]
+                (when (not ok?)
+                  (let [nx (+ cx dx) ny (+ cy dy) nz (+ cz dz)]
+                    (when (and (>= nx 0) (and (< nx dm)
+                               (and (>= ny 0) (and (< ny dm)
+                                    (and (>= nz 0) (< nz dm))))))
+                      (when (BlasVoxel.inside-sdf? (PyramidBlas64.get-u32 blas ring-pool nx ny nz))
+                        (set! ok? true))))))))
+          ok?))))
+
+  ;; Rebind endpoint A (`is-a? = true`) or B (`is-a? = false`) after tight-fit upsampling or `2x` rim expansion
+  ;; (`old-gpos -> new-gpos, new-vs`, `0.000000` world pop!), returning the updated snapped `(Vector3 Int)` voxel!
+  (defn rebind-endpoint! [j is-a? blas ring-pool old-gpos new-gpos rot new-vs]
+    (let [irot (Quaternion.conjugate rot)
+          dloc (Quaternion.rotate &irot &(Vector3.sub old-gpos new-gpos))
+          anc  (if is-a?
+                 (Vector3.add (BlasJoint.anchor-a j) &dloc)
+                 (Vector3.add (BlasJoint.anchor-b j) &dloc))
+          v0   (anchor-local->voxel3 blas new-vs &anc)
+          vs   (snap-to-nearest-solid-voxel3 blas ring-pool &v0)]
+      (do
+        (if is-a?
+          (BlasJoint.set-anchor-a! j anc)
+          (BlasJoint.set-anchor-b! j anc))
+        vs)))
+
+  ;; Attempt to transfer orphaned endpoint A (`is-a? = true`) or B (`is-a? = false`) from fractured parent
+  ;; `(par-gpos, par-rot)` onto severed child island `(child-blas, child-gpos, child-vs)`!
+  ;; Updates `j`'s anchor and `out-vox3` in-place and returns `true` iff the bolt landed on solid child voxels.
+  (defn try-transfer-to-child! [j is-a? par-gpos par-rot child-blas ring-pool child-gpos child-vs out-vox3]
+    (let [irot (Quaternion.conjugate par-rot)
+          panc (if is-a? (BlasJoint.anchor-a j) (BlasJoint.anchor-b j))
+          pw   (Vector3.add par-gpos &(Quaternion.rotate par-rot panc))
+          canc (Quaternion.rotate &irot &(Vector3.sub &pw child-gpos))
+          cv0  (anchor-local->voxel3 child-blas child-vs &canc)
+          cvs  (snap-to-nearest-solid-voxel3 child-blas ring-pool &cv0)
+          cdm  @(PyramidBlas64.dim child-blas)
+          cx   @(Vector3.x &cvs)
+          cy   @(Vector3.y &cvs)
+          cz   @(Vector3.z &cvs)]
+      (if (and (>= cx 0) (and (< cx cdm)
+               (and (>= cy 0) (and (< cy cdm)
+                    (and (>= cz 0) (and (< cz cdm)
+                         (BlasVoxel.inside-sdf? (PyramidBlas64.get-u32 child-blas ring-pool cx cy cz))))))))
+        (do
+          (if is-a?
+            (BlasJoint.set-anchor-a! j canc)
+            (BlasJoint.set-anchor-b! j canc))
+          (Vector3.set-x! out-vox3 cx)
+          (Vector3.set-y! out-vox3 cy)
+          (Vector3.set-z! out-vox3 cz)
+          true)
+        false)))
+
+  ;; Scale-covariant dimensional scaling of `BlasJoint` `j` by factor `eff-s`:
+  ;;   - `anchor ~ s`, `Slider` `motor-vel` & `min/max-limit ~ s`
+  ;;   - `Hinge` `max-motor-force ~ s^5`, `Slider` `max-motor-force ~ s^4`
+  ;;   - `break-force ~ s^3`, `break-torque ~ s^4`
+  (defn scale-covariant! [j scale-a? scale-b? scale-shared? eff-s]
+    (let [s2   (* eff-s eff-s)
+          s3   (* s2 eff-s)
+          s4   (* s3 eff-s)
+          s5   (* s4 eff-s)
+          kind @(BlasJoint.kind j)
+          fsc  (if (= kind BLAS_JOINT_HINGE) s5 s4)]
+      (do
+        (when scale-a?
+          (BlasJoint.set-anchor-a! j (Vector3.mul (BlasJoint.anchor-a j) eff-s)))
+        (when scale-b?
+          (BlasJoint.set-anchor-b! j (Vector3.mul (BlasJoint.anchor-b j) eff-s)))
+        (when scale-shared?
+          (do
+            (when (= kind BLAS_JOINT_SLIDER)
+              (do
+                (BlasJoint.set-motor-vel! j (* @(BlasJoint.motor-vel j) eff-s))
+                (when (<= @(BlasJoint.min-limit j) @(BlasJoint.max-limit j))
+                  (do
+                    (BlasJoint.set-min-limit! j (* @(BlasJoint.min-limit j) eff-s))
+                    (BlasJoint.set-max-limit! j (* @(BlasJoint.max-limit j) eff-s))))))
+            (when (> @(BlasJoint.max-motor-force j) 0.0)
+              (BlasJoint.set-max-motor-force! j (* @(BlasJoint.max-motor-force j) fsc)))
+            (when (> @(BlasJoint.break-force j) 0.0)
+              (BlasJoint.set-break-force! j (* @(BlasJoint.break-force j) s3)))
+            (when (> @(BlasJoint.break-torque j) 0.0)
+              (BlasJoint.set-break-torque! j (* @(BlasJoint.break-torque j) s4))))))))
+)
+
+;; Coupled Multi-Body `10,000:1` Mass-Ratio `AVBD` World Stepper over `BlasRigidBody` + `BlasJoint` + `BlasContact`!
+(defmodule BlasAVBD
+  (defn step-joints! [blas-bodies blas-joints joint-body-a joint-body-b gravity-accel dt sweeps]
+    (let [nb   (Array.length blas-bodies)
+          nj   (Array.length blas-joints)
+          rbs  (the (Array RigidBody) [])
+          cons (the (Array AVBDConstraint) [])]
+      (do
+        (for [i 0 nb]
+          (let [bb (Array.unsafe-nth blas-bodies i)
+                rb (BlasDynamics.to-rigidbody bb)]
+            (do
+              (when (not @(BlasRigidBody.is-static bb))
+                (RigidBody.apply-force! &rb &(Vector3.mul gravity-accel @(BlasRigidBody.mass bb))))
+              (Array.push-back! &rbs rb))))
+        (for [k 0 nj]
+          (let [j   (Array.unsafe-nth blas-joints k)
+                ia  @(Array.unsafe-nth joint-body-a k)
+                ib  @(Array.unsafe-nth joint-body-b k)
+                ma  (if (and (>= ia 0) (< ia nb)) @(BlasRigidBody.mass (Array.unsafe-nth blas-bodies ia)) 1.0)
+                mb  (if (and (>= ib 0) (< ib nb)) @(BlasRigidBody.mass (Array.unsafe-nth blas-bodies ib)) 1.0)
+                stf (* (max 1.0 (+ ma mb)) 200.0)]
+            (Array.push-back! &cons (BlasJoints.to-avbd-constraint j ia ib stf))))
+        (AVBD.step! &rbs &cons dt sweeps)
+        (for [i 0 nb]
+          (BlasDynamics.sync-from-rigidbody! (Array.unsafe-nth blas-bodies i) (Array.unsafe-nth &rbs i)))
+        (for [k 0 nj]
+          (let [j  (Array.unsafe-nth blas-joints k)
+                ac (Array.unsafe-nth &cons k)]
+            (when @(BlasJoint.active j)
+              (do
+                (BlasJoint.set-last-force! j @(AVBDConstraint.last-force ac))
+                (BlasJoint.set-last-torque! j @(AVBDConstraint.last-torque ac))
+                (when @(AVBDConstraint.broken ac)
+                  (do
+                    (BlasJoint.set-broken! j true)
+                    (BlasJoint.set-active! j false))))))))))
+)

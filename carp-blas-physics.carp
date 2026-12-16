@@ -1,12 +1,16 @@
 ;; =============================================================================
 ;; carp-blas-physics / carp-blas-physics.carp
-;; Bitwise Rigid-Body Mechanics over `TreeBlas64` & `PyramidBlas64`:
+;; Bitwise Rigid-Body Mechanics over `TreeBlas64` & `PyramidBlas64` (built on `carp-physics-3d`!):
 ;;   - `blas_inertia.carp`     : Loop-free 64-bit bitplane `POPCNT` + `FOLD_BIT` `3x3` inertia tensor
 ;;   - `blas_fracture.carp`    : Re-entrant `SWAR` `dilate64` + 6-face Union-Find island splitting
-;;   - `blas_narrowphase.carp` : Direct surface-strided dual-`PyramidBlas64` voxel narrowphase
+;;   - `blas_narrowphase.carp` : Direct surface-strided dual-`PyramidBlas64` voxel narrowphase -> `Contact`
+;;   - `blas_dynamics.carp`    : `BlasRigidBody` <-> `carp-physics-3d` `RigidBody` / `Integrator` / `Solver` bridge
+;;   - `blas_joints.carp`      : `BlasJoint` <-> `carp-physics-3d` `PhysicsJoints` & `10,000:1` `AVBD` bridge (`BlasAVBD`)
 ;; =============================================================================
 
-(load "blas_inertia.carp")
-(load "blas_fracture.carp")
-(load "blas_narrowphase.carp")
-(load "blas_dynamics.carp")
+(load-once "blas_inertia.carp")
+(load-once "blas_fracture.carp")
+(load-once "blas_narrowphase.carp")
+(load-once "blas_dynamics.carp")
+(load-once "blas_joints.carp")
+(load-once "blas_blueprint.carp")

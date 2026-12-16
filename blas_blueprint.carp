@@ -1,0 +1,166 @@
+;; =============================================================================
+;; carp-blas-physics / blas_blueprint.carp
+;; Scale-Invariant Single- & Multi-BLAS Contraption Blueprints (`BlasBlueprint`):
+;;   - Packs each `PyramidBlas64` part into a `0-RingPool-slot` `BlasSnapshot`
+;;   - Normalizes internal & world-pinned `BlasJoint`s (`Weld`, `Ball`,
+;;     `Hinge+Motor`, `Slider+Piston`) by `ref-scale`
+;;   - Instantiates working copies across 60+ orders of magnitude with exact
+;;     dimensional covariance (`vs ~ s`, `limits ~ s`, `v_slider ~ s`,
+;;     `F_slider ~ s^4`, `tau_hinge ~ s^5`, `F_break ~ s^3`, `tau_break ~ s^4`)!
+;; =============================================================================
+
+(use Double)
+(use Vector3)
+(use Quaternion)
+
+(deftype BlasBlueprintPart [
+  rel-pos   (Vector3 Double) ;; Offset from contraption centroid in `ref-scale` units
+  rel-rot   Quaternion
+  rel-vs    Double           ;; `voxel-size / ref-scale`
+  rel-hdiag Double           ;; `half-diag / ref-scale`
+  is-static Bool
+  snapshot  BlasSnapshot     ;; `0-RingPool-slot` serialized `PyramidBlas64` (`FOLD_BIT` + raw bricks)
+])
+
+(deftype BlasBlueprintJoint [
+  kind            Int
+  part-a          Int              ;; Index in `parts` (`-1` = pinned to world/pocket frame)
+  part-b          Int              ;; Index in `parts` (`-1` = pinned to world/pocket frame)
+  vox-a           (Vector3 Int)
+  vox-b           (Vector3 Int)
+  rel-anchor-a    (Vector3 Double)
+  rel-anchor-b    (Vector3 Double)
+  axis-a          (Vector3 Double)
+  axis-b          (Vector3 Double)
+  rel-rot         Quaternion
+  rel-min-lim     Double
+  rel-max-lim     Double
+  motor-vel       Double
+  rel-motor-force Double
+  rel-break-force Double
+  rel-break-torq  Double
+  user-gain       Double           ;; Caller-defined coupling gain (e.g. PDE wind/electro motor gain)
+])
+
+(deftype BlasBlueprint [
+  name   String
+  parts  (Array BlasBlueprintPart)
+  joints (Array BlasBlueprintJoint)
+])
+
+(defmodule BlasBlueprints
+  (defn index-of-id [ids target]
+    (let [found -1]
+      (do
+        (for [i 0 (Array.length ids)]
+          (when (and (< found 0) (= @(Array.unsafe-nth ids i) target))
+            (set! found i)))
+        found)))
+
+  ;; Pack `src-blas` into a `0-RingPool-slot` `BlasBlueprintPart` normalized by `ref-scale`!
+  (defn pack-part [src-blas ring-pool rel-pos rel-rot rel-vs rel-hdiag is-static]
+    (BlasBlueprintPart.init
+      @rel-pos @rel-rot rel-vs rel-hdiag is-static
+      (PyramidBlas64.snapshot src-blas ring-pool)))
+
+  ;; Materialize a `BlasBlueprintPart` into a live `PyramidBlas64` in `ring-pool`!
+  (defn unpack-part! [part ring-pool]
+    (PyramidBlas64.from-snapshot! (BlasBlueprintPart.snapshot part) ring-pool))
+
+  ;; True iff `part`'s `BlasSnapshot` contains any `BlasVoxel` with `temp_k > min-temp-k`
+  (defn part-has-temp-above? [part min-temp-k]
+    (BlasSnapshot.has-voxel-temp-above? (BlasBlueprintPart.snapshot part) min-temp-k))
+
+  ;; Normalize an internal or frame-pinned (`part-a < 0` or `part-b < 0`) `BlasJoint` around `centroid` & `ref-scale`!
+  (defn normalize-joint [j part-a part-b vox-a vox-b body-a body-b centroid ref-scale user-gain]
+    (let [rloc   (max (Double.pow 10.0 -290.0) ref-scale)
+          inv-r  (/ 1.0 rloc)
+          inv-r3 (* inv-r (* inv-r inv-r))
+          inv-r4 (* inv-r3 inv-r)
+          inv-r5 (* inv-r4 inv-r)
+          ga     (BlasDynamics.geometric-center body-a)
+          gb     (BlasDynamics.geometric-center body-b)
+          qa     (BlasRigidBody.rot body-a)
+          qb     (BlasRigidBody.rot body-b)
+          rancA  (if (>= part-a 0)
+                   (Vector3.mul (BlasJoint.anchor-a j) inv-r)
+                   (let [pwa (Vector3.add &ga &(Quaternion.rotate qa (BlasJoint.anchor-a j)))]
+                     (Vector3.mul &(Vector3.sub &pwa centroid) inv-r)))
+          rancB  (if (>= part-b 0)
+                   (Vector3.mul (BlasJoint.anchor-b j) inv-r)
+                   (let [pwb (Vector3.add &gb &(Quaternion.rotate qb (BlasJoint.anchor-b j)))]
+                     (Vector3.mul &(Vector3.sub &pwb centroid) inv-r)))
+          axA    (if (>= part-a 0)
+                   @(BlasJoint.axis-a j)
+                   (Quaternion.rotate qa (BlasJoint.axis-a j)))
+          axB    (if (>= part-b 0)
+                   @(BlasJoint.axis-b j)
+                   (Quaternion.rotate qb (BlasJoint.axis-b j)))
+          rrot   (if (and (>= part-a 0) (>= part-b 0))
+                   @(BlasJoint.rel-rot j)
+                   (if (< part-a 0)
+                     (Quaternion.normalize &(Quaternion.mul qa (BlasJoint.rel-rot j)))
+                     (Quaternion.normalize
+                       &(Quaternion.mul (BlasJoint.rel-rot j) &(Quaternion.conjugate qb)))))
+          va     (if (>= part-a 0) @vox-a (Vector3.init -1 -1 -1))
+          vb     (if (>= part-b 0) @vox-b (Vector3.init -1 -1 -1))
+          kind   @(BlasJoint.kind j)
+          hasl?  (<= @(BlasJoint.min-limit j) @(BlasJoint.max-limit j))
+          rmin   (if hasl? (* @(BlasJoint.min-limit j) inv-r) 1.0)
+          rmax   (if hasl? (* @(BlasJoint.max-limit j) inv-r) -1.0)
+          rmvel  (if (= kind BLAS_JOINT_SLIDER)
+                   (* @(BlasJoint.motor-vel j) inv-r)
+                   @(BlasJoint.motor-vel j))
+          rmfrc  (if (= kind BLAS_JOINT_HINGE)
+                   (* @(BlasJoint.max-motor-force j) inv-r5)
+                   (* @(BlasJoint.max-motor-force j) inv-r4))
+          rbf    (* @(BlasJoint.break-force j) inv-r3)
+          rbt    (* @(BlasJoint.break-torque j) inv-r4)]
+      (BlasBlueprintJoint.init
+        kind part-a part-b va vb rancA rancB axA axB rrot
+        rmin rmax rmvel rmfrc rbf rbt user-gain)))
+
+  ;; Instantiate a `BlasBlueprintJoint` into a live dimensionally-scaled `BlasJoint` at `(spawn-pos, spawn-rot, target-scale)`!
+  (defn instantiate-joint [bj has-a? has-b? spawn-pos spawn-rot target-scale]
+    (let [s     (max (Double.pow 10.0 -290.0) target-scale)
+          s3    (* s (* s s))
+          s4    (* s3 s)
+          s5    (* s4 s)
+          qnorm (Quaternion.normalize spawn-rot)
+          kind  @(BlasBlueprintJoint.kind bj)
+          ancA  (if has-a?
+                  (Vector3.mul (BlasBlueprintJoint.rel-anchor-a bj) s)
+                  (Vector3.add spawn-pos
+                    &(Quaternion.rotate &qnorm &(Vector3.mul (BlasBlueprintJoint.rel-anchor-a bj) s))))
+          ancB  (if has-b?
+                  (Vector3.mul (BlasBlueprintJoint.rel-anchor-b bj) s)
+                  (Vector3.add spawn-pos
+                    &(Quaternion.rotate &qnorm &(Vector3.mul (BlasBlueprintJoint.rel-anchor-b bj) s))))
+          axA   (if has-a?
+                  @(BlasBlueprintJoint.axis-a bj)
+                  (Quaternion.rotate &qnorm (BlasBlueprintJoint.axis-a bj)))
+          axB   (if has-b?
+                  @(BlasBlueprintJoint.axis-b bj)
+                  (Quaternion.rotate &qnorm (BlasBlueprintJoint.axis-b bj)))
+          rrot  (if (and has-a? has-b?)
+                  @(BlasBlueprintJoint.rel-rot bj)
+                  (if (not has-a?)
+                    (Quaternion.normalize &(Quaternion.mul &qnorm (BlasBlueprintJoint.rel-rot bj)))
+                    (Quaternion.normalize
+                      &(Quaternion.mul (BlasBlueprintJoint.rel-rot bj) &(Quaternion.conjugate &qnorm)))))
+          hasl? (<= @(BlasBlueprintJoint.rel-min-lim bj) @(BlasBlueprintJoint.rel-max-lim bj))
+          lo    (if hasl? (* @(BlasBlueprintJoint.rel-min-lim bj) s) 1.0)
+          hi    (if hasl? (* @(BlasBlueprintJoint.rel-max-lim bj) s) -1.0)
+          mvel  (if (= kind BLAS_JOINT_SLIDER)
+                  (* @(BlasBlueprintJoint.motor-vel bj) s)
+                  @(BlasBlueprintJoint.motor-vel bj))
+          mfrc  (if (= kind BLAS_JOINT_HINGE)
+                  (* @(BlasBlueprintJoint.rel-motor-force bj) s5)
+                  (* @(BlasBlueprintJoint.rel-motor-force bj) s4))
+          bf    (* @(BlasBlueprintJoint.rel-break-force bj) s3)
+          bt    (* @(BlasBlueprintJoint.rel-break-torq bj) s4)]
+      (BlasJoint.init
+        kind true false
+        ancA ancB axA axB rrot
+        lo hi mvel mfrc bf bt 0.0 0.0)))
+)

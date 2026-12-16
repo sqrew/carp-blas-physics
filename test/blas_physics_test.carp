@@ -1,7 +1,8 @@
 ;; =============================================================================
 ;; carp-blas-physics / test/blas_physics_test.carp
 ;; `--log-memory` Verification Suite for Bitplane + `FOLD_BIT` Inertia Tensors,
-;; `SWAR` `dilate64` Union-Find Fracture Splitting, and Dual-BLAS Narrowphase
+;; `SWAR` `dilate64` Union-Find Fracture Splitting, Dual-BLAS Narrowphase, and
+;; Unified `carp-physics-3d` (`Integrator`, `Solver`, `PhysicsJoints`, & `AVBD`)!
 ;; =============================================================================
 
 (load "Test.carp")
@@ -15,23 +16,44 @@
 (defn near? [a b eps]
   (< (Double.abs (- a b)) eps))
 
+(defn set-solid-vox! [blas pool vx vy vz solid? mat-u32]
+  (let [bx  (/ vx 4) by (/ vy 4) bz (/ vz 4)
+        pid (PyramidBlas64.ensure-unfolded-brick! blas pool bx by bz true)]
+    (when (> pid 0)
+      (let [bit (PyramidBlas64.local-bit (Int.bit-and vx 3) (Int.bit-and vy 3) (Int.bit-and vz 3))
+            hb  (* pid 8)
+            hdr (PyramidBlas64.headers blas)
+            olo @(Array.unsafe-nth hdr (+ hb 0))
+            ohi @(Array.unsafe-nth hdr (+ hb 1))
+            slo @(Array.unsafe-nth hdr (+ hb 2))
+            shi @(Array.unsafe-nth hdr (+ hb 3))]
+        (do
+          (RingPool.write-word! pool pid bit (if solid? mat-u32 (Uint32.from-long 0l)))
+          (Array.aset! hdr (+ hb 0) (if solid? (cblas-set-lo olo bit) (cblas-clr-lo olo bit)))
+          (Array.aset! hdr (+ hb 1) (if solid? (cblas-set-hi ohi bit) (cblas-clr-hi ohi bit)))
+          (Array.aset! hdr (+ hb 2) (if solid? (cblas-set-lo slo bit) (cblas-clr-lo slo bit)))
+          (Array.aset! hdr (+ hb 3) (if solid? (cblas-set-hi shi bit) (cblas-clr-hi shi bit)))
+          (when (not solid?)
+            (ignore (PyramidBlas64.try-fold-or-free-brick! blas pool bx by bz))))))))
+
 (defn main []
   (let [state (Test.State.init 0 0)]
     (do
       ;; 1. Exact Analytical Box Mass & `3x3` Inertia Tensor (`TreeBlas64` vs `PyramidBlas64`, Folded vs Unfolded!)
-      ;;    `16^3` cube at `vsize = 0.25 m` => `L = 4.0 m`, `density = 1000.0 kg/m^3`
-      ;;    `M = 64000.0 kg`, `I_xx = I_yy = I_zz = (1/12) * 64000 * (4^2 + 4^2) = 170666.66666666666`!
       (let [npool (SlabPool.new 3 64 128)
             lpool (SlabPool.new 1 64 128)
             tree  (TreeBlas64.new 2 1) ;; depth 2 => 16^3
-            rpool (RingPool.new 256 64)
-            pblas (PyramidBlas64.new &rpool 16 4)]
+            rpool (RingPool.new 256 1)
+            pblas (PyramidBlas64.new &rpool 16 1)
+            u-sol (Uint32.from-long 1l)
+            u-dmg (BlasVoxel.pack-solid-full 3 -0.90 1650.0 19) ;; `damage_q5 = 19` (`0x01000000` bit set, `phase = 0` solid!)
+            u-liq (Uint32.from-long 268435458l)] ;; `CBPHYS_FOLD_LIQ_BIT (0x10000000) | 2`
         (do
-          (TreeBlas64.fill-uniform-u32! &tree &npool &lpool (Uint32.from-long 1l))
+          (TreeBlas64.fill-uniform-u32! &tree &npool &lpool u-sol)
           (for [bz 0 4]
             (for [by 0 4]
               (for [bx 0 4]
-                (FvmMatter.set-folded-brick! &pblas &rpool bx by bz 1 false))))
+                (PyramidBlas64.set-folded-brick! &pblas &rpool bx by bz u-sol))))
 
           (let [tp      (BlasInertia.from-tree &tree &npool 0.25 1000.0)
                 pp-fold (BlasInertia.from-pyramid &pblas true 0.25 1000.0)
@@ -49,7 +71,7 @@
                             "Symmetric 16^3 cube CoM sits at exact geometric origin (0,0,0)"))
 
               ;; Unfold corner brick `(0,0,0)` into 64 fine bitplane voxels and verify invariance + I * I_inv == 1!
-              (ignore (FvmMatter.unfold-brick! &pblas &rpool 0 0 0))
+              (ignore (PyramidBlas64.ensure-unfolded-brick! &pblas &rpool 0 0 0 true))
               (let [pp-mix (BlasInertia.from-pyramid &pblas true 0.25 1000.0)
                     i00    @(Array.unsafe-nth (BlasMassProps.i-com &pp-mix) 0)
                     inv00  @(Array.unsafe-nth (BlasMassProps.i-inv &pp-mix) 0)]
@@ -59,8 +81,13 @@
                   (set! state (Test.assert-true &state (near? (* i00 inv00) 1.0 0.000001)
                                 "I_com * I_inv == Identity"))))))
 
-          ;; Verify `solid-only? = true` ignores folded liquid water bricks (`mat 2, is-liq = true`)!
-          (FvmMatter.set-folded-brick! &pblas &rpool 3 3 3 2 true)
+          ;; Verify `solid-only? = true` keeps folded solid bricks with `damage_q5 = 19` (`0x01000000` bit set)
+          ;; while ignoring folded liquid water bricks (`CBPHYS_FOLD_LIQ_BIT = 0x10000000`)!
+          (PyramidBlas64.set-folded-brick! &pblas &rpool 2 2 2 u-dmg)
+          (let [pp-dmg (BlasInertia.from-pyramid &pblas true 0.25 1000.0)]
+            (set! state (Test.assert-equal &state 4096l @(BlasMassProps.voxel-count &pp-dmg)
+                          "solid-only? = true preserves FOLD_BIT damaged solid bricks (damage_q5=19, phase=0)")))
+          (PyramidBlas64.set-folded-brick! &pblas &rpool 3 3 3 u-liq)
           (let [pp-sol (BlasInertia.from-pyramid &pblas true 0.25 1000.0)]
             (set! state (Test.assert-equal &state 4032l @(BlasMassProps.voxel-count &pp-sol)
                           "solid-only? = true excludes FOLD_BIT liquid bricks from rigid-body inertia")))
@@ -69,30 +96,26 @@
           (PyramidBlas64.clear! &pblas &rpool)))
 
       ;; 2. `SWAR` `dilate64` + 6-Face Union-Find Fracture Detection & Lossless `FOLD_BIT` Island Splitting!
-      (let [rpool   (RingPool.new 256 128)
-            pblas   (PyramidBlas64.new &rpool 32 4) ;; 32^3 (`bdim = 8`)
-            sol-c   (FvmCell.init 1 0 0 65535 0 0)
-            mt-c    (FvmCell.empty)]
+      (let [rpool (RingPool.new 64 128)
+            pblas (PyramidBlas64.new &rpool 32 1)
+            u-sol (Uint32.from-long 1l)]
         (do
-          ;; Left heavy head: `2x2x2 = 8` FOLD_BIT rock bricks (`512` solid voxels) at `bx in 1..2, by in 3..4, bz in 3..4`
           (for [bz 3 5]
             (for [by 3 5]
               (for [bx 1 3]
-                (FvmMatter.set-folded-brick! &pblas &rpool bx by bz 1 false))))
-          ;; Right smaller head: `1x2x2 = 4` FOLD_BIT rock bricks (`256` solid voxels) at `bx = 6, by in 3..4, bz in 3..4`
+                (PyramidBlas64.set-folded-brick! &pblas &rpool bx by bz u-sol))))
           (for [bz 3 5]
             (for [by 3 5]
-              (FvmMatter.set-folded-brick! &pblas &rpool 6 by bz 1 false)))
-          ;; Thin 12-voxel rock bridge connecting `vx = 12..23` (`bx = 3..5`) at `(vy = 14, vz = 14)`
+              (PyramidBlas64.set-folded-brick! &pblas &rpool 6 by bz u-sol)))
           (for [vx 12 24]
-            (FvmMatter.set-cell! &pblas &rpool vx 14 14 &sol-c false))
+            (set-solid-vox! &pblas &rpool vx 14 14 true u-sol))
 
           (set! state (Test.assert-equal &state 1 (BlasFracture.count-pyramid-islands &pblas true)
                         "Intact asymmetric dumbbell with 1-voxel neck detects as 1 connected island"))
 
-          ;; Sever 4 voxels in the middle of the bridge (`vx = 16..19`, i.e. all 4 voxels in brick `bx = 4`)!
+          ;; Sever 4 voxels in the middle of the bridge (`vx = 16..19`)!
           (for [vx 16 20]
-            (FvmMatter.set-cell! &pblas &rpool vx 14 14 &mt-c false))
+            (set-solid-vox! &pblas &rpool vx 14 14 false u-sol))
 
           (set! state (Test.assert-equal &state 2 (BlasFracture.count-pyramid-islands &pblas true)
                         "Severing 4 neck voxels immediately triggers 2 disconnected islands"))
@@ -127,18 +150,19 @@
                             "Parent + fractured child release 100% of RingPool slots"))))))
 
       ;; 3. Direct Surface-Strided Dual-`PyramidBlas64` Rotated Voxel-vs-Voxel Narrowphase!
-      (let [rpool  (RingPool.new 256 64)
-            box-a  (PyramidBlas64.new &rpool 16 4) ;; `16 * 0.1m = 1.6m` cube (`hext = 0.8m`)
-            box-b  (PyramidBlas64.new &rpool 16 4)
-            rot-a  (Quaternion.from-axis-angle (Vector3.normalize &(Vector3.init 1.0 0.5 0.8)) 0.55)
-            rot-b  (Quaternion.identity)]
+      (let [rpool (RingPool.new 64 64)
+            box-a (PyramidBlas64.new &rpool 16 1)
+            box-b (PyramidBlas64.new &rpool 16 1)
+            rot-a (Quaternion.from-axis-angle (Vector3.normalize &(Vector3.init 1.0 0.5 0.8)) 0.55)
+            rot-b (Quaternion.identity)
+            u-sol (Uint32.from-long 1l)]
         (do
           (for [bz 0 4]
             (for [by 0 4]
               (for [bx 0 4]
                 (do
-                  (FvmMatter.set-folded-brick! &box-a &rpool bx by bz 1 false)
-                  (FvmMatter.set-folded-brick! &box-b &rpool bx by bz 1 false)))))
+                  (PyramidBlas64.set-folded-brick! &box-a &rpool bx by bz u-sol)
+                  (PyramidBlas64.set-folded-brick! &box-b &rpool bx by bz u-sol)))))
 
           (let [hits-overlap (BlasNarrowphase.collide-pyramids
                                &box-a &(Vector3.init 0.0 1.45 0.0) &rot-a 0.1
@@ -164,19 +188,16 @@
 
       ;; 4. Multi-Scale (`1.0m` Coarse vs `0.10m` Fine) Order-Symmetric Sub-Voxel Narrowphase!
       (let [rpool (RingPool.new 64 64)
-            big   (PyramidBlas64.new &rpool 16 1) ;; `16 * 1.0m = 16.0m` cube (`[-8..+8]m`)
-            tiny  (PyramidBlas64.new &rpool 16 1) ;; `16 * 0.1m = 1.6m` shard (`[-0.8..+0.8]m`)
+            big   (PyramidBlas64.new &rpool 16 1)
+            tiny  (PyramidBlas64.new &rpool 16 1)
             q0    (Quaternion.identity)]
         (do
           (for [bz 0 4]
             (for [by 0 4]
               (for [bx 0 4]
                 (PyramidBlas64.set-folded-brick! &big &rpool bx by bz (Uint32.from-long 1l)))))
-          ;; Make `tiny` a thin 1-brick (`0.4m`) plate at center `(bx=2, by=2, bz=2)` -> `[0..0.4m]` local!
-          ;; A coarse `1.0m` center loop would miss a `0.4m` plate completely without fine-into-coarse auto-swap!
           (PyramidBlas64.set-folded-brick! &tiny &rpool 2 2 2 (Uint32.from-long 2l))
 
-          ;; Place `tiny` so its `[0..0.4m]` brick grazes `0.04m` inside `big`'s `+Y = +8.0m` top face (`pos_y = 7.96m`)!
           (let [p-big  (Vector3.init 0.0 0.0 0.0)
                 p-tiny (Vector3.init 0.35 7.96 0.35)
                 c-ftoc (BlasNarrowphase.collide-pyramids &tiny &p-tiny &q0 0.1 &big &p-big &q0 1.0 false 16)
@@ -201,8 +222,8 @@
       (let [rpool (RingPool.new 64 64)
             pblas (PyramidBlas64.new &rpool 32 1)]
         (do
-          (PyramidBlas64.set-folded-brick! &pblas &rpool 1 3 4 (Uint32.from-long 1l)) ;; vx = 4..7
-          (PyramidBlas64.set-folded-brick! &pblas &rpool 5 3 4 (Uint32.from-long 1l)) ;; vx = 20..23 (gap at vx = 8..19!)
+          (PyramidBlas64.set-folded-brick! &pblas &rpool 1 3 4 (Uint32.from-long 1l))
+          (PyramidBlas64.set-folded-brick! &pblas &rpool 5 3 4 (Uint32.from-long 1l))
           (let [sb (BlasFracture.slab-bounds &pblas false)]
             (do
               (set! state (Test.assert-equal &state 4 @(BlasSlabBounds.min-x &sb)
@@ -215,7 +236,8 @@
                             "1D SWAR reports exact first void-slab plane x == 8"))))
           (PyramidBlas64.clear! &pblas &rpool)))
 
-      ;; 6. `BlasDynamics` 6-DOF Lie-Poisson Dzhanibekov Flip & Grazing Voxel Contact Spin-Up!
+      ;; 6. `BlasDynamics` (backed by `carp-physics-3d` `Integrator` & `Solver`!)
+      ;;    6-DOF Lie-Poisson Dzhanibekov Flip & Grazing Voxel Contact Spin-Up!
       (let [rpool (RingPool.new 64 128)
             thnd  (PyramidBlas64.new &rpool 16 1)
             wall  (PyramidBlas64.new &rpool 16 1)
@@ -223,18 +245,17 @@
             q0    (Quaternion.identity)
             zero3 (Vector3.init 0.0 0.0 0.0)]
         (do
-          ;; Triaxial T-handle in `16^3`: long stem along Y (`by=0..3, bx=1, bz=1`), crossbar along X (`bx=0..2, by=2, bz=1`)
           (for [by 0 4]
             (PyramidBlas64.set-folded-brick! &thnd &rpool 1 by 1 (Uint32.from-long 1l)))
           (PyramidBlas64.set-folded-brick! &thnd &rpool 0 2 1 (Uint32.from-long 1l))
           (PyramidBlas64.set-folded-brick! &thnd &rpool 2 2 1 (Uint32.from-long 1l))
 
-          (let [w0   (Vector3.init 6.0 0.12 0.10)
-                body (BlasDynamics.body-from-pyramid
-                       0 0 &thnd false &zero3 &q0 &zero3 &w0 0.25 1000.0 0.5 0.4 false)
-                l0   @(BlasRigidBody.ang-mom &body)
-                lm0  (Vector3.mag &l0)
-                lhat (Vector3.normalize &l0)
+          (let [w0     (Vector3.init 6.0 0.12 0.10)
+                body   (BlasDynamics.body-from-pyramid
+                         0 0 &thnd false &zero3 &q0 &zero3 &w0 0.25 1000.0 0.5 0.4 false)
+                l0     @(BlasRigidBody.ang-mom &body)
+                lm0    (Vector3.mag &l0)
+                lhat   (Vector3.normalize &l0)
                 min-e2 1.0]
             (do
               (for [s 0 450]
@@ -246,11 +267,10 @@
               (let [lm1 (Vector3.mag (BlasRigidBody.ang-mom &body))]
                 (do
                   (set! state (Test.assert-true &state (< min-e2 -0.85)
-                                "BlasDynamics Lie-Poisson integrator reproduces spontaneous 180-deg Dzhanibekov flip"))
+                                "carp-physics-3d-backed BlasDynamics reproduces spontaneous 180-deg Dzhanibekov flip"))
                   (set! state (Test.assert-true &state (near? lm0 lm1 0.000001)
-                                "BlasDynamics Lie-Poisson integrator conserves |L_world| to < 1e-6"))))))
+                                "carp-physics-3d-backed BlasDynamics conserves |L_world| to < 1e-6"))))))
 
-          ;; Off-center grazing bounce of `shrd` (`0.1m` voxels) off static `wall` (`1.0m` voxels)!
           (for [bz 0 4]
             (for [by 0 4]
               (for [bx 0 4]
@@ -270,7 +290,7 @@
                 jn     (BlasDynamics.resolve-contacts! &b-shrd &b-wall &cts 0.005 0.6)]
             (do
               (set! state (Test.assert-true &state (> jn 0.0)
-                            "BlasDynamics.resolve-contacts! applies positive normal bounce impulse"))
+                            "BlasDynamics.resolve-contacts! (carp-physics-3d Solver) applies positive bounce impulse"))
               (set! state (Test.assert-true &state (> @(Vector3.y (BlasRigidBody.vel &b-shrd)) 2.0)
                             "Dynamic shard rebounds upward (+Y) off static 1.0m voxel wall"))
               (set! state (Test.assert-true &state (> (Vector3.mag (BlasRigidBody.omega &b-shrd)) 0.2)
@@ -279,6 +299,81 @@
           (PyramidBlas64.clear! &thnd &rpool)
           (PyramidBlas64.clear! &wall &rpool)
           (PyramidBlas64.clear! &shrd &rpool)))
+
+      ;; 7. `BlasJoints` & `BlasAVBD` (`carp-physics-3d` `AVBD`!) on Voxel Contraptions:
+      ;;    500:1 Off-Center Heavy Voxel Rotor Driven by Motorized Hinge + Breakable Voxel Weld!
+      (let [rpool  (RingPool.new 64 128)
+            hub-b  (PyramidBlas64.new &rpool 16 1)
+            rot-b  (PyramidBlas64.new &rpool 16 1)
+            q0     (Quaternion.identity)
+            zero3  (Vector3.init 0.0 0.0 0.0)]
+        (do
+          (PyramidBlas64.set-folded-brick! &hub-b &rpool 2 2 2 (Uint32.from-long 1l))
+          ;; Asymmetric Gold rotor arm (`bx = 2..3` off-center so `com-local != 0`!)
+          (PyramidBlas64.set-folded-brick! &rot-b &rpool 2 2 2 (Uint32.from-long 7l))
+          (PyramidBlas64.set-folded-brick! &rot-b &rpool 3 2 2 (Uint32.from-long 7l))
+          (let [stator (BlasDynamics.body-from-pyramid
+                         0 0 &hub-b false &zero3 &q0 &zero3 &zero3 0.25 1000.0 0.2 0.5 true)
+                rotor  (BlasDynamics.body-from-pyramid
+                         1 1 &rot-b false &(Vector3.init 1.0 0.0 0.0) &q0 &zero3 &zero3 0.10 19300.0 0.2 0.5 false)
+                frag   (BlasDynamics.body-from-pyramid
+                         2 0 &hub-b false &(Vector3.init 0.0 2.0 0.0) &q0 &zero3 &zero3 0.25 2500.0 0.2 0.5 false)
+                jh     (BlasJoints.create-at-world BLAS_JOINT_HINGE &stator &rotor
+                         &(Vector3.init 0.5 0.0 0.0) &(Vector3.init 0.0 0.0 1.0) 1.0 -1.0 0.0 0.0)
+                jw     (BlasJoints.create-at-world BLAS_JOINT_WELD  &stator &frag
+                         &(Vector3.init 0.0 1.0 0.0) &(Vector3.init 0.0 1.0 0.0) 1.0 -1.0 150.0 0.0)]
+            (do
+              (BlasJoints.set-motor! &jh 2.5 120000.0)
+              (let [bods [stator rotor frag]
+                    jnts [jh jw]
+                    ja   [0 0]
+                    jb   [1 2]
+                    grav (Vector3.init 0.0 -25.0 0.0)]
+                (do
+                  (for [s 0 30]
+                    (BlasAVBD.step-joints! &bods &jnts &ja &jb &grav 0.01 10))
+                  (let [wz-rot @(Vector3.z (BlasRigidBody.omega (Array.unsafe-nth &bods 1)))
+                        w-brk  @(BlasJoint.broken (Array.unsafe-nth &jnts 1))]
+                    (do
+                      (set! state (Test.assert-true &state (> wz-rot 1.2)
+                                    "BlasAVBD Hinge Motor drives off-center heavy Gold voxel rotor around Z axle!"))
+                      (set! state (Test.assert-true &state w-brk
+                                    "BlasAVBD Breakable Weld snaps cleanly when heavy voxel load exceeds break-force!"))))))))
+          (PyramidBlas64.clear! &hub-b &rpool)
+          (PyramidBlas64.clear! &rot-b &rpool)))
+
+      ;; 8. Voxel-Bolt Integrity (`anchor-voxel-intact?`), `scale-covariant!`, & `BlasBlueprints` (`s^5` Hinge Torque Scaling)!
+      (let [rpool (RingPool.new 64 128)
+            pb    (PyramidBlas64.new &rpool 16 1)
+            q0    (Quaternion.identity)
+            z3    (Vector3.init 0.0 0.0 0.0)
+            w-sol (BlasVoxel.pack-solid-sdf 4 -1.25 295.0)]
+        (do
+          (PyramidBlas64.set-folded-brick! &pb &rpool 2 2 2 w-sol)
+          (let [b0   (BlasDynamics.body-from-pyramid 0 0 &pb true &z3 &q0 &z3 &z3 0.25 1000.0 0.3 0.5 false)
+                b1   (BlasDynamics.body-from-pyramid 1 0 &pb true &(Vector3.init 1.0 0.0 0.0) &q0 &z3 &z3 0.25 1000.0 0.3 0.5 false)
+                jh   (BlasJoints.create-at-world BLAS_JOINT_HINGE &b0 &b1
+                       &(Vector3.init 0.25 0.25 0.25) &(Vector3.init 0.0 1.0 0.0) 1.0 -1.0 100.0 200.0)
+                v0   (BlasJoints.anchor-local->voxel3 &pb 0.25 (BlasJoint.anchor-a &jh))
+                vsnp (BlasJoints.snap-to-nearest-solid-voxel3 &pb &rpool &v0)
+                _    (BlasJoints.set-motor! &jh 4.0 3200.0)
+                bj   (BlasBlueprints.normalize-joint &jh 0 1 &vsnp &vsnp &b0 &b1 &(Vector3.init 0.5 0.0 0.0) 2.0 1.0)
+                jhlf (BlasBlueprints.instantiate-joint &bj true true &z3 &q0 1.0) ;; `1.0 / 2.0 = 0.5x` scale -> `0.5^5 = 1/32` torque (`100.0`)!
+                part (BlasBlueprints.pack-part &pb &rpool &z3 &q0 0.125 1.0 false)]
+            (do
+              (set! state (Test.assert-true &state (BlasJoints.anchor-voxel-intact? &pb &rpool &vsnp)
+                            "BlasJoints.snap-to-nearest-solid-voxel3 & anchor-voxel-intact? locate live solid voxel bolt"))
+              (set! state (Test.assert-true &state (and (near? @(BlasJoint.max-motor-force &jhlf) 100.0 0.0001)
+                                                        (near? @(BlasJoint.break-force &jhlf) 12.5 0.0001))
+                            "BlasBlueprints scales Hinge torque as s^5 (3200 -> 100) & break-force as s^3 (100 -> 12.5) at 0.5x scale"))
+              (PyramidBlas64.clear! &pb &rpool)
+              (set! state (Test.assert-equal &state 0 (RingPool.live-count &rpool)
+                            "BlasBlueprintPart holds 0 RingPool slots after source BLAS is cleared"))
+              (let [upb (BlasBlueprints.unpack-part! &part &rpool)]
+                (do
+                  (set! state (Test.assert-true &state (BlasJoints.anchor-voxel-intact? &upb &rpool &vsnp)
+                                "BlasBlueprints.unpack-part! restores intact voxel bolt geometry"))
+                  (PyramidBlas64.clear! &upb &rpool)))))))
 
       (Test.print-test-results &state)
       (if (> @(Test.State.failed &state) 0) 1 0))))

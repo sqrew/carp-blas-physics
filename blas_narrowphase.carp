@@ -34,7 +34,7 @@
         (Array.aset! &p 8  @(Quaternion.y &ir))
         (Array.aset! &p 9  @(Quaternion.z &ir))
         (Array.aset! &p 10 @(Quaternion.w &ir))
-        (Array.aset! &p 11 (if (> vs 0.000000001) vs 0.01))
+        (Array.aset! &p 11 (let [mn (Double.pow 10.0 -90.0)] (if (> vs mn) vs mn)))
         p)))
 
   ;; Generate up to `max-contacts` voxel-level contacts between two oriented `PyramidBlas64` bodies!
@@ -45,17 +45,17 @@
             pose-b (pack-pose pos-b rot-b vs-b)
             raw-c  (Array.replicate (* mc 7) &0.0)
             n      (cbphys-collide-c
-                     (cslab-arr-ptr (PyramidBlas64.dir blas-a))
-                     (cslab-arr-ptr (PyramidBlas64.headers blas-a))
+                     (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-a))
+                     (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-a))
                      @(PyramidBlas64.bdim blas-a)
-                     (cblas-dbl-arr-ptr &pose-a)
-                     (cslab-arr-ptr (PyramidBlas64.dir blas-b))
-                     (cslab-arr-ptr (PyramidBlas64.headers blas-b))
+                     (cinterop-f64-arr-ptr &pose-a)
+                     (cinterop-u32-arr-ptr (PyramidBlas64.dir blas-b))
+                     (cinterop-u32-arr-ptr (PyramidBlas64.headers blas-b))
                      @(PyramidBlas64.bdim blas-b)
-                     (cblas-dbl-arr-ptr &pose-b)
+                     (cinterop-f64-arr-ptr &pose-b)
                      (if solid-only? 1 0)
                      mc
-                     (cblas-dbl-arr-ptr &raw-c))
+                     (cinterop-f64-arr-ptr &raw-c))
             out    []]
         (do
           (for [i 0 n]
@@ -70,6 +70,24 @@
                                 @(Array.unsafe-nth &raw-c (+ b 5)))
                   @(Array.unsafe-nth &raw-c (+ b 6))))))
           out))))
+
+  ;; Convert `(Array BlasContact)` into `carp-physics-3d` `(Array Contact)` (`Contact.init depth point normal`)
+  (defn to-physics-contacts [bcontacts]
+    (let [n   (Array.length bcontacts)
+          out []]
+      (do
+        (for [i 0 n]
+          (let [bc (Array.unsafe-nth bcontacts i)]
+            (Array.push-back! &out
+              (Contact.init @(BlasContact.depth bc)
+                            @(BlasContact.point bc)
+                            @(BlasContact.normal bc)))))
+        out)))
+
+  ;; Generate `carp-physics-3d` `(Array Contact)` directly from two oriented `PyramidBlas64` volumes!
+  (defn collide-pyramids-contacts [blas-a pos-a rot-a vs-a blas-b pos-b rot-b vs-b solid-only? max-contacts]
+    (let [bc (collide-pyramids blas-a pos-a rot-a vs-a blas-b pos-b rot-b vs-b solid-only? max-contacts)]
+      (to-physics-contacts &bc)))
 
   ;; Convenience overload reading `(pos, rot, voxel-size)` directly from two `TlasIndex` instance slots!
   (defn collide-tlas-instances [tlas inst-a blas-a inst-b blas-b solid-only? max-contacts]
