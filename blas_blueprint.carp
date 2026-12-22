@@ -37,6 +37,9 @@
   rel-max-lim     Double
   motor-vel       Double
   rel-motor-force Double
+  rel-spring-k    Double
+  rel-spring-damp Double
+  rel-spring-rest Double
   rel-break-force Double
   rel-break-torq  Double
   user-gain       Double           ;; Caller-defined coupling gain (e.g. PDE wind/electro motor gain)
@@ -75,7 +78,8 @@
   (defn normalize-joint [j part-a part-b vox-a vox-b body-a body-b centroid ref-scale user-gain]
     (let [rloc   (max (Double.pow 10.0 -290.0) ref-scale)
           inv-r  (/ 1.0 rloc)
-          inv-r3 (* inv-r (* inv-r inv-r))
+          inv-r2 (* inv-r inv-r)
+          inv-r3 (* inv-r2 inv-r)
           inv-r4 (* inv-r3 inv-r)
           inv-r5 (* inv-r4 inv-r)
           ga     (BlasDynamics.geometric-center body-a)
@@ -105,29 +109,36 @@
           va     (if (>= part-a 0) @vox-a (Vector3.init -1 -1 -1))
           vb     (if (>= part-b 0) @vox-b (Vector3.init -1 -1 -1))
           kind   @(BlasJoint.kind j)
+          hng?   (= kind BLAS_JOINT_HINGE)
           hasl?  (<= @(BlasJoint.min-limit j) @(BlasJoint.max-limit j))
-          rmin   (if hasl? (* @(BlasJoint.min-limit j) inv-r) 1.0)
-          rmax   (if hasl? (* @(BlasJoint.max-limit j) inv-r) -1.0)
+          lsc    (if hng? 1.0 inv-r)
+          rmin   (if hasl? (* @(BlasJoint.min-limit j) lsc) 1.0)
+          rmax   (if hasl? (* @(BlasJoint.max-limit j) lsc) -1.0)
           rmvel  (if (= kind BLAS_JOINT_SLIDER)
                    (* @(BlasJoint.motor-vel j) inv-r)
                    @(BlasJoint.motor-vel j))
-          rmfrc  (if (= kind BLAS_JOINT_HINGE)
+          rmfrc  (if hng?
                    (* @(BlasJoint.max-motor-force j) inv-r5)
                    (* @(BlasJoint.max-motor-force j) inv-r4))
+          rsk    (* @(BlasJoint.spring-k j) (if hng? inv-r3 inv-r))
+          rsd    (* @(BlasJoint.spring-damp j) (if hng? inv-r4 inv-r2))
+          rsr    (* @(BlasJoint.spring-rest j) (if hng? 1.0 inv-r))
           rbf    (* @(BlasJoint.break-force j) inv-r3)
           rbt    (* @(BlasJoint.break-torque j) inv-r4)]
       (BlasBlueprintJoint.init
         kind part-a part-b va vb rancA rancB axA axB rrot
-        rmin rmax rmvel rmfrc rbf rbt user-gain)))
+        rmin rmax rmvel rmfrc rsk rsd rsr rbf rbt user-gain)))
 
   ;; Instantiate a `BlasBlueprintJoint` into a live dimensionally-scaled `BlasJoint` at `(spawn-pos, spawn-rot, target-scale)`!
   (defn instantiate-joint [bj has-a? has-b? spawn-pos spawn-rot target-scale]
     (let [s     (max (Double.pow 10.0 -290.0) target-scale)
-          s3    (* s (* s s))
+          s2    (* s s)
+          s3    (* s2 s)
           s4    (* s3 s)
           s5    (* s4 s)
           qnorm (Quaternion.normalize spawn-rot)
           kind  @(BlasBlueprintJoint.kind bj)
+          hng?  (= kind BLAS_JOINT_HINGE)
           ancA  (if has-a?
                   (Vector3.mul (BlasBlueprintJoint.rel-anchor-a bj) s)
                   (Vector3.add spawn-pos
@@ -149,18 +160,22 @@
                     (Quaternion.normalize
                       &(Quaternion.mul (BlasBlueprintJoint.rel-rot bj) &(Quaternion.conjugate &qnorm)))))
           hasl? (<= @(BlasBlueprintJoint.rel-min-lim bj) @(BlasBlueprintJoint.rel-max-lim bj))
-          lo    (if hasl? (* @(BlasBlueprintJoint.rel-min-lim bj) s) 1.0)
-          hi    (if hasl? (* @(BlasBlueprintJoint.rel-max-lim bj) s) -1.0)
+          lsc   (if hng? 1.0 s)
+          lo    (if hasl? (* @(BlasBlueprintJoint.rel-min-lim bj) lsc) 1.0)
+          hi    (if hasl? (* @(BlasBlueprintJoint.rel-max-lim bj) lsc) -1.0)
           mvel  (if (= kind BLAS_JOINT_SLIDER)
                   (* @(BlasBlueprintJoint.motor-vel bj) s)
                   @(BlasBlueprintJoint.motor-vel bj))
-          mfrc  (if (= kind BLAS_JOINT_HINGE)
+          mfrc  (if hng?
                   (* @(BlasBlueprintJoint.rel-motor-force bj) s5)
                   (* @(BlasBlueprintJoint.rel-motor-force bj) s4))
+          sk    (* @(BlasBlueprintJoint.rel-spring-k bj) (if hng? s3 s))
+          sd    (* @(BlasBlueprintJoint.rel-spring-damp bj) (if hng? s4 s2))
+          sr    (* @(BlasBlueprintJoint.rel-spring-rest bj) (if hng? 1.0 s))
           bf    (* @(BlasBlueprintJoint.rel-break-force bj) s3)
           bt    (* @(BlasBlueprintJoint.rel-break-torq bj) s4)]
       (BlasJoint.init
         kind true false
         ancA ancB axA axB rrot
-        lo hi mvel mfrc bf bt 0.0 0.0)))
+        lo hi mvel mfrc sk sd sr bf bt 0.0 0.0)))
 )

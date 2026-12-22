@@ -9,24 +9,30 @@
 ;; a physical weld/axle bolt off its voxel!
 ;; =============================================================================
 
-(def BLAS_JOINT_WELD   0)
-(def BLAS_JOINT_BALL   1)
-(def BLAS_JOINT_HINGE  2)
-(def BLAS_JOINT_SLIDER 3)
+(def BLAS_JOINT_WELD     0)
+(def BLAS_JOINT_BALL     1)
+(def BLAS_JOINT_HINGE    2)
+(def BLAS_JOINT_SLIDER   3)
+(def BLAS_JOINT_DISTANCE 4)
+(def BLAS_JOINT_SPRING   5)
+(def BLAS_JOINT_ROPE     6)
 
 (deftype BlasJoint [
-  kind            Int              ;; `0=Weld, 1=Ball, 2=Hinge, 3=Slider`
+  kind            Int              ;; `0=Weld, 1=Ball, 2=Hinge, 3=Slider, 4=DistanceRod, 5=CoilSpring, 6=Rope`
   active          Bool
   broken          Bool
   anchor-a        (Vector3 Double) ;; Body A local offset from `geometric-center`
   anchor-b        (Vector3 Double) ;; Body B local offset from `geometric-center`
   axis-a          (Vector3 Double) ;; Body A local unit axis (`Hinge` axle / `Slider` rail)
   axis-b          (Vector3 Double) ;; Body B local unit axis (`Hinge` axle)
-  rel-rot         Quaternion       ;; Reference `conj(rot_A) * rot_B` for `Weld` & `Slider`
-  min-limit       Double           ;; `Slider` min axial travel (`meters`)
-  max-limit       Double           ;; `Slider` max axial travel
+  rel-rot         Quaternion       ;; Reference `conj(rot_A) * rot_B` for `Weld`, `Slider`, & `Hinge` twist zero
+  min-limit       Double           ;; `Slider`/`Spring` min travel (`m`) or `Hinge` min angle (`rad`)
+  max-limit       Double           ;; `Slider`/`Spring`/`Rope` max travel (`m`) or `Hinge` max angle (`rad`)
   motor-vel       Double           ;; Target `Hinge` `rad/s` or `Slider` `m/s`
   max-motor-force Double           ;; Max `Hinge` motor torque (`N*m`) or `Slider` force (`N`); `0.0` = free/unpowered
+  spring-k        Double           ;; Implicit Hookean stiffness (`N/m` for `Slider`/`Spring`, `N*m/rad` for `Hinge`)
+  spring-damp     Double           ;; Implicit viscous damping (`N*s/m` for `Slider`/`Spring`, `N*m*s/rad` for `Hinge`)
+  spring-rest     Double           ;; Rest coordinate (`m` or `rad`; `< min-limit` = preloaded valve seat!)
   break-force     Double           ;; Max linear force (`N`) before joint snaps; `<= 0.0` = unbreakable
   break-torque    Double           ;; Max torque (`N*m`) before joint snaps; `<= 0.0` = unbreakable
   last-force      Double           ;; Telemetry: last solved constraint force (`N`)
@@ -48,6 +54,9 @@
       @(BlasJoint.max-limit j)
       @(BlasJoint.motor-vel j)
       @(BlasJoint.max-motor-force j)
+      @(BlasJoint.spring-k j)
+      @(BlasJoint.spring-damp j)
+      @(BlasJoint.spring-rest j)
       @(BlasJoint.break-force j)
       @(BlasJoint.break-torque j)
       @(BlasJoint.last-force j)
@@ -63,17 +72,25 @@
   ;; Convert a `BlasJoint` between `idx-a` and `idx-b` into a `carp-physics-3d` `AVBDConstraint`!
   (defn to-avbd-constraint [j idx-a idx-b stiffness]
     (let [jk    @(BlasJoint.kind j)
-          ak    (if (= jk BLAS_JOINT_WELD)   AVBD_WELD
-                (if (= jk BLAS_JOINT_HINGE)  AVBD_HINGE
-                (if (= jk BLAS_JOINT_SLIDER) AVBD_SLIDER
-                    AVBD_BALL_SOCKET)))
-          k0    (max 100.0 stiffness)
-          kmax  (* k0 2000.0)
+          ak    (if (= jk BLAS_JOINT_WELD)     AVBD_WELD
+                (if (= jk BLAS_JOINT_HINGE)    AVBD_HINGE
+                (if (= jk BLAS_JOINT_SLIDER)   AVBD_SLIDER
+                (if (= jk BLAS_JOINT_DISTANCE) AVBD_DISTANCE
+                (if (= jk BLAS_JOINT_SPRING)   AVBD_SPRING
+                (if (= jk BLAS_JOINT_ROPE)     AVBD_ROPE
+                    AVBD_BALL_SOCKET))))))
+          k0    (if (= jk BLAS_JOINT_SPRING) (max 1.0 @(BlasJoint.spring-k j)) (max 100.0 stiffness))
+          kmax  (if (= jk BLAS_JOINT_SPRING) k0 (* k0 2000.0))
+          rlen  (if (or (= jk BLAS_JOINT_DISTANCE) (or (= jk BLAS_JOINT_SPRING) (= jk BLAS_JOINT_ROPE)))
+                  (if (and (= jk BLAS_JOINT_ROPE) (<= @(BlasJoint.min-limit j) @(BlasJoint.max-limit j)))
+                    (max 0.0 @(BlasJoint.max-limit j))
+                    (max 0.0 @(BlasJoint.spring-rest j)))
+                  0.0)
           up3   (Vector3.init 0.0 1.0 0.0)
           c     (AVBDConstraint.init
                   ak idx-a idx-b
                   @(BlasJoint.anchor-a j) @(BlasJoint.anchor-b j)
-                  up3 0.0 0.0 0.0 0.0
+                  up3 rlen 0.0 0.0 0.0
                   k0 kmax 0.0 0.0 0.0 0.0
                   (Vector3.init 0.0 0.0 0.0) (Vector3.init 0.0 0.0 0.0)
                   @(BlasJoint.axis-a j) @(BlasJoint.axis-b j)
@@ -105,6 +122,37 @@
         @(PhysicsJoint.max-limit &pj)
         @(PhysicsJoint.motor-vel &pj)
         @(PhysicsJoint.max-motor-force &pj)
+        @(PhysicsJoint.spring-k &pj)
+        @(PhysicsJoint.spring-damp &pj)
+        @(PhysicsJoint.spring-rest &pj)
+        @(PhysicsJoint.break-force &pj)
+        @(PhysicsJoint.break-torque &pj)
+        @(PhysicsJoint.last-force &pj)
+        @(PhysicsJoint.last-torque &pj))))
+
+  ;; Create a two-anchor point-to-point `BlasJoint` (`BLAS_JOINT_DISTANCE`, `BLAS_JOINT_SPRING`, `BLAS_JOINT_ROPE`)
+  ;; between `world-pt-a` on `body-a` and `world-pt-b` on `body-b`!
+  (defn create-between-points [kind body-a body-b world-pt-a world-pt-b rest-len min-lim max-lim spring-k spring-damp break-force]
+    (let [rb-a (BlasDynamics.to-rigidbody body-a)
+          rb-b (BlasDynamics.to-rigidbody body-b)
+          pj   (PhysicsJoints.create-between-points
+                 kind &rb-a &rb-b world-pt-a world-pt-b rest-len min-lim max-lim spring-k spring-damp break-force)]
+      (BlasJoint.init
+        @(PhysicsJoint.kind &pj)
+        @(PhysicsJoint.active &pj)
+        @(PhysicsJoint.broken &pj)
+        @(PhysicsJoint.anchor-a &pj)
+        @(PhysicsJoint.anchor-b &pj)
+        @(PhysicsJoint.axis-a &pj)
+        @(PhysicsJoint.axis-b &pj)
+        @(PhysicsJoint.rel-rot &pj)
+        @(PhysicsJoint.min-limit &pj)
+        @(PhysicsJoint.max-limit &pj)
+        @(PhysicsJoint.motor-vel &pj)
+        @(PhysicsJoint.max-motor-force &pj)
+        @(PhysicsJoint.spring-k &pj)
+        @(PhysicsJoint.spring-damp &pj)
+        @(PhysicsJoint.spring-rest &pj)
         @(PhysicsJoint.break-force &pj)
         @(PhysicsJoint.break-torque &pj)
         @(PhysicsJoint.last-force &pj)
@@ -114,6 +162,12 @@
     (do
       (BlasJoint.set-motor-vel! j target-vel)
       (BlasJoint.set-max-motor-force! j (max 0.0 max-force-or-torque))))
+
+  (defn set-spring! [j stiffness damping rest-coord]
+    (do
+      (BlasJoint.set-spring-k! j (max 0.0 stiffness))
+      (BlasJoint.set-spring-damp! j (max 0.0 damping))
+      (BlasJoint.set-spring-rest! j rest-coord)))
 
   ;; Solve `n-iters` 3x3 Delassus sweeps on `j` via `carp-physics-3d`'s `PhysicsJoints.solve-pair!`
   (defn solve-pair! [j body-a body-b dt n-iters check-break?]
@@ -266,7 +320,9 @@
         false)))
 
   ;; Scale-covariant dimensional scaling of `BlasJoint` `j` by factor `eff-s`:
-  ;;   - `anchor ~ s`, `Slider` `motor-vel` & `min/max-limit ~ s`
+  ;;   - `anchor ~ s`, linear `min/max-limit` & `spring-rest ~ s` (`Hinge` radian angles stay `~ s^0`!)
+  ;;   - `k_linear ~ s` & `c_linear ~ s^2` (`F = k * dx ~ s^2 == P * A` -> scale-invariant valve cracking pressure in kPa!)
+  ;;   - `k_torsion ~ s^3` & `c_torsion ~ s^4` (`tau = k_theta * dtheta ~ s^3 == P * A * r`!)
   ;;   - `Hinge` `max-motor-force ~ s^5`, `Slider` `max-motor-force ~ s^4`
   ;;   - `break-force ~ s^3`, `break-torque ~ s^4`
   (defn scale-covariant! [j scale-a? scale-b? scale-shared? eff-s]
@@ -275,7 +331,11 @@
           s4   (* s3 eff-s)
           s5   (* s4 eff-s)
           kind @(BlasJoint.kind j)
-          fsc  (if (= kind BLAS_JOINT_HINGE) s5 s4)]
+          hng? (= kind BLAS_JOINT_HINGE)
+          lin? (or (= kind BLAS_JOINT_SLIDER)
+                   (or (= kind BLAS_JOINT_DISTANCE)
+                       (or (= kind BLAS_JOINT_SPRING) (= kind BLAS_JOINT_ROPE))))
+          fsc  (if hng? s5 s4)]
       (do
         (when scale-a?
           (BlasJoint.set-anchor-a! j (Vector3.mul (BlasJoint.anchor-a j) eff-s)))
@@ -284,12 +344,18 @@
         (when scale-shared?
           (do
             (when (= kind BLAS_JOINT_SLIDER)
+              (BlasJoint.set-motor-vel! j (* @(BlasJoint.motor-vel j) eff-s)))
+            (when lin?
               (do
-                (BlasJoint.set-motor-vel! j (* @(BlasJoint.motor-vel j) eff-s))
+                (BlasJoint.set-spring-rest! j (* @(BlasJoint.spring-rest j) eff-s))
                 (when (<= @(BlasJoint.min-limit j) @(BlasJoint.max-limit j))
                   (do
                     (BlasJoint.set-min-limit! j (* @(BlasJoint.min-limit j) eff-s))
                     (BlasJoint.set-max-limit! j (* @(BlasJoint.max-limit j) eff-s))))))
+            (when (> @(BlasJoint.spring-k j) 0.0)
+              (BlasJoint.set-spring-k! j (* @(BlasJoint.spring-k j) (if hng? s3 eff-s))))
+            (when (> @(BlasJoint.spring-damp j) 0.0)
+              (BlasJoint.set-spring-damp! j (* @(BlasJoint.spring-damp j) (if hng? s4 s2))))
             (when (> @(BlasJoint.max-motor-force j) 0.0)
               (BlasJoint.set-max-motor-force! j (* @(BlasJoint.max-motor-force j) fsc)))
             (when (> @(BlasJoint.break-force j) 0.0)

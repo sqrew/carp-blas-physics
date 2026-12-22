@@ -373,7 +373,18 @@
                 (do
                   (set! state (Test.assert-true &state (BlasJoints.anchor-voxel-intact? &upb &rpool &vsnp)
                                 "BlasBlueprints.unpack-part! restores intact voxel bolt geometry"))
-                  (PyramidBlas64.clear! &upb &rpool)))))))
+                  (PyramidBlas64.clear! &upb &rpool)))
+              ;; Verify scale-invariant valve cracking pressure (`F_crack = k * |s_rest| ~ s^2 == P_crack * A`) on `Slider+Spring`!
+              (let [js   (BlasJoints.create-at-world BLAS_JOINT_SLIDER &b0 &b1
+                           &(Vector3.init 0.5 0.0 0.0) &(Vector3.init 1.0 0.0 0.0) 0.0 0.8 0.0 0.0)
+                    _    (BlasJoints.set-spring! &js 400.0 20.0 -0.20) ;; `ref-scale = 2.0`: `F_crack = 400 * 0.20 = 80 N`
+                    bjs  (BlasBlueprints.normalize-joint &js 0 1 &vsnp &vsnp &b0 &b1 &(Vector3.init 0.5 0.0 0.0) 2.0 0.0)
+                    js2  (BlasBlueprints.instantiate-joint &bjs true true &z3 &q0 1.0) ;; `0.5x` scale -> `k = 200`, `rest = -0.10` -> `F_crack = 20 N == 80 * 0.5^2`!
+                    fcr  (* @(BlasJoint.spring-k &js2) (Double.abs @(BlasJoint.spring-rest &js2)))]
+                (set! state (Test.assert-true &state (and (near? @(BlasJoint.spring-k &js2) 200.0 0.0001)
+                                                          (and (near? @(BlasJoint.spring-rest &js2) -0.10 0.0001)
+                                                               (near? fcr 20.0 0.0001)))
+                              "BlasBlueprints scales Slider spring k ~ s & preload ~ s so valve cracking pressure P_crack (F_crack / A ~ s^2 / s^2) is 100% scale-invariant!")))))))
 
       (Test.print-test-results &state)
       (if (> @(Test.State.failed &state) 0) 1 0))))
